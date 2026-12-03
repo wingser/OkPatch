@@ -1491,7 +1491,7 @@ def _profiles_from_curls(commands: List[str]) -> List[DeviceProfile]:
 
 _DEVICE_KEY_RE = re.compile(
     r"(?:^|;)(x-api-eid-token|wg-sdk-token|clientversion|client_version|user-agent|"
-    r"osversion|os_version|openudid|d_brand|d_model|pt_key|pt_pin|screen|build|uuid|ua|"
+    r"osversion|os_version|openudid|d_brand|d_model|pt_key|pt_pin|eid_token|screen|build|uuid|ua|"
     r"area|gps_area|un_area|longitude|latitude|lng|lat|tttparams|partner|unionid|union_id)=",
     flags=re.I,
 )
@@ -1557,7 +1557,7 @@ def _has_device_fields(text: str) -> bool:
 
 def _profile_from_device_text(text: str) -> Optional[DeviceProfile]:
     fields = _device_fields(text)
-    pin = unquote(fields.get("pt_pin", ""))
+    pin = _field_text(fields.get("pt_pin", "")).split(";", 1)[0].split("&", 1)[0].strip()
     pt_key = fields.get("pt_key", "")
     if not pin or not pt_key:
         print("分号配置里没有 pt_key 或 pt_pin，已跳过")
@@ -1565,7 +1565,7 @@ def _profile_from_device_text(text: str) -> Optional[DeviceProfile]:
     form = {
         "uuid": fields.get("uuid", ""),
         "openudid": fields.get("openudid", ""),
-        "x-api-eid-token": fields.get("x-api-eid-token", ""),
+        "x-api-eid-token": fields.get("x-api-eid-token") or fields.get("eid_token") or "",
         "wg-sdk-token": fields.get("wg-sdk-token", ""),
         "d_brand": fields.get("d_brand", ""),
         "d_model": fields.get("d_model", ""),
