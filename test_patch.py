@@ -614,6 +614,26 @@ def main():
     shutil.rmtree(tmp4, ignore_errors=True)
     tmp_root[0] = tmp
 
+    # --- 16. 新部署缺少 patch_invite_codes.json -> 自动生成默认配置 ---
+    tmp5, scripts5, sub5 = build_sandbox()
+    tmp_root[0] = tmp5
+    cfg5 = os.path.join(scripts5, "patch_invite_codes.json")
+    if os.path.isfile(cfg5):
+        os.remove(cfg5)
+    r8 = run_patch(scripts5, sub5)
+    check("16a 缺失配置时 patch 成功", r8.returncode == 0, r8.stderr.strip()[:120])
+    check("16b 自动创建默认配置", os.path.isfile(cfg5) and "CREATE 默认配置" in r8.stdout)
+    try:
+        default_cfg = json.load(open(cfg5, encoding="utf-8"))
+    except (OSError, ValueError):
+        default_cfg = {}
+    check("16c 默认配置含各活动空桶",
+          isinstance(default_cfg, dict)
+          and all(isinstance(default_cfg.get(key), dict)
+                  for key in ("farm", "fish", "jdg", "qqg", "xpjb", "ttgjd", "plant", "flu")))
+    shutil.rmtree(tmp5, ignore_errors=True)
+    tmp_root[0] = tmp
+
     print("=" * 60)
     print("结果: PASS=%d FAIL=%d" % (PASS, FAIL))
     if KEEP:

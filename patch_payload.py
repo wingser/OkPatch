@@ -418,6 +418,32 @@ def log(message):
             pass
 
 
+def default_invite_config():
+    """新部署还没有 patch_invite_codes.json 时，生成一份可直接用的空结构。"""
+    cfg = {
+        "_说明": "自己的助力码。键是活动，值是 {pt_pin: 助力码}。补丁默认取 CK 顺序最后一个账号的码；某活动可加 '_target': '<pt_pin>' 强制指定。改本文件后无需重新打补丁，脚本运行时实时读取。",
+        "_来源": "由 patch_payload.py 在首次部署时自动生成，之后会从订阅 cache 合并。",
+        "_ck顺序": [],
+    }
+    activities = set(CACHE_TO_ACTIVITY.values())
+    activities.update({"farm", "fish", "jdg", "qqg", "xpjb", "ttgjd", "plant", "flu"})
+    for activity in sorted(activities):
+        cfg.setdefault(activity, {})
+    return cfg
+
+
+def ensure_default_config(config_path, dry_run):
+    """配置缺失时创建新文件；dry-run 只报告，不落盘。"""
+    log("%s 默认配置: %s" % ("DRY  " if dry_run else "CREATE", config_path))
+    if dry_run:
+        return
+    temporary = config_path + ".tmp"
+    with open(temporary, "w", encoding="utf-8", newline="\n") as handle:
+        json.dump(default_invite_config(), handle, ensure_ascii=False, indent=2)
+        handle.write("\n")
+    os.replace(temporary, config_path)
+
+
 def sync_invite_cache(root, config_path, dry_run):
     """把订阅 cache 下各 *_invite.json 的最新邀请码合并进 patch_invite_codes.json。
     只新增/更新变化的 pin，不删除已有项（手动补的码不会被覆盖掉）。"""
@@ -753,8 +779,7 @@ def main():
     config_path = os.path.join(script_dir, CONFIG_NAME)
     _LOG_PATH = os.path.join(script_dir, LOG_NAME)
     if not os.path.isfile(config_path):
-        log("FAIL missing config: " + config_path)
-        raise SystemExit("missing " + config_path)
+        ensure_default_config(config_path, dry_run)
 
     log("=== START dry_run=%s sub_dir=%s ===" % (dry_run, root))
     sync_invite_cache(root, config_path, dry_run)
