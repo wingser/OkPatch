@@ -1,0 +1,628 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+patch_payload.py 端到端测试。
+
+模拟服务器目录结构：
+  <tmp>/scripts/  放 jd_patch 子目录（patch_payload.py、配置、baseline/）
+  <tmp>/sub/      订阅目录，含 _payload/、_aes.py、_key.py       （对应 "$SUB_DIR"）
+
+覆盖：
+  1. dry-run 不写回
+  2. 真实 patch 写回且加密可解密
+  3. patch 后源码可编译
+  4. 作者码彻底清除（常量值为空、全文无作者码）
+  5. 使用点被替换为 my_invite_code(...)
+  6. 误替换检查：assist_labels 里的 FARM_INVITE_CODE 不能变成带 pin 的调用
+  7. helper 运行时取码：CK 最后账号优先 / 自己则往前找 / 无码返回空 / 绝不回落作者码
+  8. JSON 热重载（改配置不用重打补丁）
+  9. 幂等性（重复 patch 不重复注入）
+
+用法：
+  python test_patch.py             # 全部测试，沙箱用完即删
+  python test_patch.py --keep      # 保留沙箱目录，打印路径便于人工检查
+"""
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+from typing import List
+
+HERE = os.path.dirname(os.path.abspath(__file__))          # jd_patch 子目录
+PROJECT = os.path.dirname(HERE)                            # 仓库根，含 _payload / _aes / _key
+PY = sys.executable
+KEEP = "--keep" in sys.argv
+
+# 作者写死的码 -> 活动名，用于"彻底清除"检查
+AUTHOR_CODES = {
+    "ycXdOaS1kgrIDBRVL8ygeON8g1KRpQqsYQ": "farm",
+    "Y9UY7X4B": "fish",
+    "k4nwhm7pyobk3lcwbxrdumc7pbo3ri4d2kndxty": "plant",
+    "a5d6ba7fe72e4140b61764b8823721a7": "xpjb",
+    "U6CCS6_Xt7kyH70MP38d1N71xK13FESr-NYSjrh1zMk": "ttgjd/jdg",
+}
+
+# 日志里确认的 CK 顺序
+CK_PINS = [
+    "jd_6e5d04f223c3e",
+    "ningnzhang",
+    "jd_tZZZCqCMhfgJ",
+    "jd_79de7a6bd505f",
+    "jd_TzfGFNlIlNqr",
+    "jd_7654f7396f6c4",  # 最后一个
+]
+LAST = CK_PINS[-1]
+SECOND = CK_PINS[-2]
+
+PLANS = {
+    "task_farm": "farm", "task_fish": "fish", "jd_byzl": "fish",
+    "jd_zddd": "plant", "jd_jdtjnc": "farm", "jd_jdg": "jdg", "jd_ttgjd": "ttgjd",
+    "jd_qqg": "qqg",
+}
+
+PASS = 0
+FAIL = 0
+
+
+def check(name, ok, detail=""):
+    global PASS, FAIL
+    if ok:
+        PASS += 1
+        print("[PASS] " + name + ((" - " + detail) if detail else ""))
+    else:
+        FAIL += 1
+        print("[FAIL] " + name + ((" - " + detail) if detail else ""))
+    return bool(ok)
+
+
+def build_sandbox():
+    tmp = tempfile.mkdtemp(prefix="jd_patch_test_")
+    scripts = os.path.join(tmp, "scripts")
+    sub = os.path.join(tmp, "sub")
+    os.makedirs(scripts)
+    os.makedirs(sub)
+    for item in ("patch_payload.py", "patch_invite_codes.json"):
+        shutil.copy2(os.path.join(HERE, item), os.path.join(scripts, item))
+    shutil.copytree(os.path.join(HERE, "baseline"), os.path.join(scripts, "baseline"))
+    shutil.copytree(os.path.join(PROJECT, "_payload"), os.path.join(sub, "_payload"))
+    for item in ("_aes.py", "_key.py"):
+        shutil.copy2(os.path.join(PROJECT, item), os.path.join(sub, item))
+    return tmp, scripts, sub
+
+
+def run_patch(scripts, sub, extra=()):
+    return subprocess.run(
+        [PY, os.path.join(scripts, "patch_payload.py"), sub] + list(extra),
+        capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=tmp_root[0],
+    )
+
+
+def present_payloads(sub):
+    """按 patch_payload.py 的口径统计当前沙箱里实际存在的目标 payload。"""
+    names = set(PLANS) | {"account_common", "author_tasks"}
+    found = set()
+    for folder, _, files in os.walk(os.path.join(sub, "_payload")):
+        for name in files:
+            if name.endswith(".py.bin") and name[:-7] in names:
+                found.add(name[:-7])
+    return found
+
+
+def handled_count(stdout):
+    """DRY/PATCH/ALREADY 都是 hook 已处理的 payload，新上游作者码走 ALREADY。"""
+    return sum(1 for line in stdout.splitlines()
+               if ".py.bin:" in line and ("DRY  " in line or "PATCH " in line or "ALREADY " in line))
+
+
+def conc_stagger_delay(account_src, command, number, seconds=None, exec_mode="conc"):
+    """在隔离命名空间里执行 conc 错峰辅助函数，返回该账号应等待的秒数。"""
+    begin = account_src.find("# __daidai_conc_stagger")
+    end = account_src.find("def ready_accounts", begin)
+    if begin < 0 or end < 0:
+        return None
+    helper = account_src[begin:end]
+    folder = tempfile.mkdtemp(prefix="jd_conc_test_")
+    db = os.path.join(folder, "daidai.db")
+    conn = sqlite3.connect(db)
+    conn.execute("create table tasks (id integer primary key, command text)")
+    conn.execute("insert into tasks (id, command) values (1, ?)", (command,))
+    conn.commit()
+    conn.close()
+    snapshot = dict(os.environ)
+    try:
+        os.environ.clear()
+        os.environ.update(snapshot)
+        os.environ["TASK_EXEC_MODE"] = exec_mode
+        os.environ["DAIDAI_TASK_ID"] = "1"
+        os.environ["DB_PATH"] = db
+        os.environ["TASK_ACCOUNT_NUMBER"] = str(number)
+        if seconds is None:
+            os.environ.pop("JD_CONC_STAGGER_SECONDS", None)
+        else:
+            os.environ["JD_CONC_STAGGER_SECONDS"] = str(seconds)
+        namespace = {
+            "os": os,
+            "re": re,
+            "List": List,
+            "_daidai_db_candidates": lambda: [db],
+            "_sqlite_readonly": lambda path: sqlite3.connect(path),
+        }
+        exec(compile(helper, "<conc-stagger>", "exec"), namespace)
+        return namespace["_conc_stagger_delay"]()
+    finally:
+        os.environ.clear()
+        os.environ.update(snapshot)
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def entry_fanout_result(account_src, env, cookies, script="jd_jrby.py"):
+    """在隔离命名空间里跑入口 fanout，用假进程验证行为，不真的启动子进程。"""
+    begin = account_src.find("# __daidai_conc_entry_fanout")
+    end = account_src.find("def ready_accounts", begin)
+    if begin < 0 or end < 0:
+        return None
+    helper = account_src[begin:end]
+    printed = []
+    spawns = []
+    sleeps = []
+
+    def fake_print(*args, **kwargs):
+        printed.append(" ".join(str(item) for item in args))
+
+    class FakeStream:
+        def __init__(self, row):
+            self.rows = ["child %d output\\n" % row]
+        def readline(self):
+            return self.rows.pop(0) if self.rows else ""
+        def close(self):
+            self.rows = []
+
+    class FakeProc:
+        def __init__(self, row):
+            self.pid = 1000 + row
+            self.stdout = FakeStream(row)
+            self.returncode = None
+        def poll(self):
+            return self.returncode
+        def wait(self):
+            self.returncode = 0
+            return 0
+
+    def fake_popen(args, **kwargs):
+        row = len(spawns) + 1
+        spawns.append({"args": list(args), "env": dict(kwargs.get("env") or {}), "kwargs": kwargs})
+        return FakeProc(row)
+
+    class FakeThread:
+        def __init__(self, target, args=(), daemon=None):
+            self.target = target
+            self.args = args
+        def start(self):
+            self.target(*self.args)
+
+    class FakeSignal:
+        SIGTERM = 15
+        SIGINT = 2
+        @staticmethod
+        def signal(signum, handler):
+            return None
+
+    class FakeAtexit:
+        @staticmethod
+        def register(handler):
+            return None
+
+    class FakeTime:
+        @staticmethod
+        def sleep(seconds):
+            sleeps.append(seconds)
+
+    class FakeSubprocess:
+        PIPE = "PIPE"
+        STDOUT = "STDOUT"
+        DEVNULL = "DEVNULL"
+        Popen = staticmethod(fake_popen)
+        @staticmethod
+        def run(*args, **kwargs):
+            return None
+
+    snapshot = dict(os.environ)
+    try:
+        os.environ.clear()
+        os.environ.update(snapshot)
+        os.environ["JD_COOKIE"] = "&".join(cookies)
+        os.environ["JD_CONC_ALL"] = "1"
+        os.environ["JD_CONC_EXCLUDE"] = ""
+        os.environ["JD_CONC_STAGGER_SECONDS"] = "0"
+        for key, value in env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = str(value)
+        namespace = {
+            "os": os,
+            "re": re,
+            "sys": type("S", (), {"argv": [script], "executable": "PY"}),
+            "subprocess": FakeSubprocess,
+            "threading": type("T", (), {"Thread": FakeThread}),
+            "time": FakeTime,
+            "atexit": FakeAtexit,
+            "signal": FakeSignal,
+            "print": fake_print,
+            "_panel_cookie_values": lambda raw: [raw],
+            "_cookie_pieces": lambda raw: list(cookies),
+        }
+        exec(compile(helper, "<conc-entry-fanout>", "exec"), namespace)
+        exit_code = None
+        try:
+            namespace["_conc_entry_fanout"]()
+        except SystemExit as exc:
+            exit_code = exc.code
+        return {
+            "spawns": spawns,
+            "sleeps": sleeps,
+            "printed": printed,
+            "exit_code": exit_code,
+        }
+    finally:
+        os.environ.clear()
+        os.environ.update(snapshot)
+
+
+def decrypt_blob(sub, name):
+    sys.path.insert(0, sub)
+    for mod in ("_aes", "_key"):
+        sys.modules.pop(mod, None)
+    from _aes import decrypt
+    from _key import KEY
+    path = os.path.join(sub, "_payload", name + ".py.bin")
+    if not os.path.isfile(path):
+        path = os.path.join(sub, "_payload", "outdate", name + ".py.bin")
+    with open(path, "rb") as handle:
+        return decrypt(KEY, handle.read()).decode("utf-8")
+
+
+def extract_helper(src):
+    a = src.find("# ==== __my_invite_helper begin")
+    b = src.find("# ==== __my_invite_helper end ====")
+    if a < 0 or b < 0:
+        return None
+    return src[a:b + len("# ==== __my_invite_helper end ====")]
+
+
+def make_helper_ns(helper, pins):
+    os.environ["JD_COOKIE"] = "&".join(
+        "pt_key=k%d;pt_pin=%s;" % (i, p) for i, p in enumerate(pins)
+    )
+    ns = {"__name__": "test_helper"}
+    exec(compile(helper, "<helper>", "exec"), ns)
+    return ns
+
+
+def main():
+    global tmp_root
+    tmp, scripts, sub = build_sandbox()
+    tmp_root = [tmp]
+    cfg_path = os.path.join(scripts, "patch_invite_codes.json")
+    cfg = json.load(open(cfg_path, encoding="utf-8"))
+
+    print("沙箱: " + tmp)
+    print("=" * 60)
+
+    # --- 1. dry-run ---
+    r = run_patch(scripts, sub, ("--dry-run",))
+    check("1a dry-run 退出码 0", r.returncode == 0, r.stderr.strip()[:120])
+    expected = len(present_payloads(sub))
+    check("1b dry-run 命中全部 payload（含 account_common）",
+          handled_count(r.stdout) == expected,
+          "实际 %d / 期望 %d" % (handled_count(r.stdout), expected))
+    # dry-run 不能写回：公共模块的作者助力开关仍应打开着
+    src0 = decrypt_blob(sub, "author_tasks")
+    check("1c dry-run 未写回（author_open 仍是原样）", "__daidai_no_author_assist" not in src0)
+    print()
+
+    # --- 2. 真实 patch ---
+    r = run_patch(scripts, sub)
+    check("2a patch 退出码 0", r.returncode == 0, r.stderr.strip()[:120])
+    # 命中计数：DRY/PATCH 是本次改到的，ALREADY 是新上游服务器下发作者码的脚本
+    check("2b patch 命中全部 payload（含 account_common）",
+          handled_count(r.stdout) == expected,
+          "实际 %d / 期望 %d" % (handled_count(r.stdout), expected))
+    check("2c 作者码来源已处理（常量已清或服务器下发已关闭）",
+          r.stdout.count("clear-const") >= 1 and r.stdout.count("server-author-code") >= 1)
+    ok_line = "OK patched %d/%d present payload(s)" % (expected, expected)
+    check("2d stdout 有 OK 结论",
+          ok_line in r.stdout and "=== END OK ===" in r.stdout,
+          r.stdout.strip()[-120:])
+    log_path = os.path.join(scripts, "patch_payload.log")
+    log_text = open(log_path, encoding="utf-8").read() if os.path.exists(log_path) else ""
+    check("2e 日志文件生成且含 OK 结论",
+          ok_line in log_text and "=== START" in log_text and "=== END OK ===" in log_text)
+
+    # --- 2f. account_common 基线补丁 ---
+    account_src = decrypt_blob(sub, "account_common")
+    check("2f account_common 语法可编译", bool(compile(account_src, "account_common", "exec") or True))
+    check("2g account_common 已注入并发修复", "__daidai_ready_accounts_env_first" in account_src
+          and 'env_raw = (os.environ.get("JD_COOKIE") or "").strip()' in account_src)
+    check("2h account_common 不再优先读库", "values = _ql_cookie_values()" in account_src
+          and account_src.count("values = _ql_cookie_values()") == 1)
+    check("2i wecom 已加入通知渠道", '"pushplus", "bark", "wecom"' in account_src)
+    check("2j wecom 作为主渠道推送",
+          'if _is_main_channel(item["name"]) or item["type"] == "wecom":' in account_src)
+    check("2k wecom 通知标签", '"企业微信" if kind == "wecom"' in account_src)
+    check("2l 保留 JD_ONLY_PINS 筛选",
+          "def _selected_pins()" in account_src
+          and "profiles = _apply_pin_limit(profiles)" in account_src)
+    check("2m 保留 start_author 参数",
+          "def ready_accounts(raw: Optional[str] = None, *, start_author: bool = True)" in account_src
+          and "if profiles and start_author:" in account_src)
+    check("2n conc 错峰补丁已注入", "__daidai_conc_stagger" in account_src
+          and "JD_CONC_STAGGER_SECONDS" in account_src)
+    conc_command = r"task addasx233_JDOOOK\jd_jrdl.py conc JD_COOKIE 4-5"
+    check("2o conc 4-5 #4 默认 0 秒", conc_stagger_delay(account_src, conc_command, 4) == 0.0)
+    check("2p conc 4-5 #5 默认 15 秒", conc_stagger_delay(account_src, conc_command, 5) == 15.0)
+    check("2q conc 间隔可配置", conc_stagger_delay(account_src, conc_command, 5, seconds=30) == 30.0)
+    check("2r conc 0 秒关闭", conc_stagger_delay(account_src, conc_command, 5, seconds=0) == 0.0)
+    list_command = r"task addasx233_JDOOOK\jd_jrby.py conc JD_COOKIE 1,2,4,5"
+    check("2s conc 显式列表按顺序错峰", conc_stagger_delay(account_src, list_command, 5) == 45.0)
+    check("2t 非法间隔回退 15 秒",
+          conc_stagger_delay(account_src, conc_command, 5, seconds="bad") == 15.0)
+    check("2u 非 conc 任务不延迟",
+          conc_stagger_delay(account_src, conc_command, 5, exec_mode="normal") == 0.0)
+    all_command = r"task addasx233_JDOOOK\jd_jrby.py conc JD_COOKIE"
+    check("2v conc 无序号 #1 默认 0 秒", conc_stagger_delay(account_src, all_command, 1) == 0.0)
+    check("2w conc 无序号 #5 默认 60 秒", conc_stagger_delay(account_src, all_command, 5) == 60.0)
+    check("2x conc 无序号可配置间隔",
+          conc_stagger_delay(account_src, all_command, 3, seconds=10) == 20.0)
+    check("2y fanout 补丁已注入", "__daidai_conc_entry_fanout" in account_src
+          and "_conc_entry_fanout()" in account_src)
+    fanout_begin = account_src.find("# __daidai_conc_entry_fanout")
+    fanout_helper = account_src[fanout_begin:account_src.find("def ready_accounts", fanout_begin)]
+    check("2y2 fanout 按面板单 & 拼接拆分账号",
+          "_cookie_pieces(raw)" in fanout_helper and "_panel_cookie_values(raw)" not in fanout_helper)
+    author_src = decrypt_blob(sub, "author_tasks")
+    check("2y3 author_tasks 作者助力已关闭",
+          "__daidai_no_author_assist" in author_src
+          and "return False  # __daidai_no_author_assist" in author_src)
+    fan_cookies = ["pt_key=k1;pt_pin=p1;", "pt_key=k2;pt_pin=p2;", "pt_key=k3;pt_pin=p3;"]
+    fan = entry_fanout_result(account_src, {}, fan_cookies)
+    check("2z fanout 默认启动全部账号",
+          fan is not None and len(fan["spawns"]) == 3 and fan["exit_code"] == 0)
+    check("2aa fanout 子进程环境变量正确",
+          fan is not None and all(
+              fan["spawns"][i]["env"]["TASK_ACCOUNT_NUMBER"] == str(i + 1)
+              and fan["spawns"][i]["env"]["TASK_ENV_NAME"] == "JD_COOKIE"
+              and fan["spawns"][i]["env"]["JD_CONC_CHILD"] == "1"
+              and fan["spawns"][i]["env"]["JD_CONC_STAGGER_SECONDS"] == "0"
+              and fan["spawns"][i]["kwargs"]["stderr"] == "STDOUT"
+              for i in range(3)))
+    check("2bb fanout 日志带账号前缀",
+          any("[JD_COOKIE#1] 开始执行" in line for line in fan["printed"]))
+    check("2cc JD_CONC_ALL=0 不 fanout",
+          entry_fanout_result(account_src, {"JD_CONC_ALL": "0"}, fan_cookies)["spawns"] == [])
+    check("2dd JD_CONC_EXCLUDE 命中不 fanout",
+          entry_fanout_result(account_src, {"JD_CONC_EXCLUDE": "jd_jrby"}, fan_cookies)["spawns"] == [])
+    check("2dd2 JD_CONC_EXCLUDE 未命中仍 fanout",
+          len(entry_fanout_result(account_src, {"JD_CONC_EXCLUDE": "jd_jrdl"}, fan_cookies)["spawns"]) == 3)
+    check("2ee 框架 conc 不重复 fanout",
+          entry_fanout_result(account_src, {"TASK_EXEC_MODE": "conc"}, fan_cookies)["spawns"] == [])
+    check("2ff 子进程标记不递归",
+          entry_fanout_result(account_src, {"JD_CONC_CHILD": "1"}, fan_cookies)["spawns"] == [])
+    check("2gg 单账号不 fanout",
+          entry_fanout_result(account_src, {}, fan_cookies[:1])["spawns"] == [])
+    check("2hh fanout 间隔按配置等待",
+          entry_fanout_result(account_src, {"JD_CONC_STAGGER_SECONDS": "15"}, fan_cookies)["sleeps"] == [15.0, 15.0])
+
+    # --- 3~6. 逐个 payload 检查 ---
+    decrypted = {}
+    for name, activity in PLANS.items():
+        src = decrypt_blob(sub, name)
+        decrypted[name] = src
+        try:
+            compile(src, name, "exec")
+            compiled = True
+        except SyntaxError:
+            compiled = False
+        authors_left = [code for code in AUTHOR_CODES if code in src]
+        helper = extract_helper(src)
+        server_mode = bool(re.search(r"\bauthor_code\s*\(", src))
+        check("3 %s 语法可编译" % name, compiled)
+        check("4 %s 作者码清零" % name, not authors_left, str(authors_left))
+        check("5 %s 已处理作者码（helper 或服务器下发已关闭）" % name,
+              (helper is not None and "my_invite_code(" in src) or server_mode)
+
+    # 6. 误替换检查：assist_labels 里的 FARM_INVITE_CODE 不能变成带 pin 的调用
+    farm = decrypted["task_farm"]
+    bad = 'my_invite_code("farm", pin)\n            labels[code]' in farm or \
+          'if code == my_invite_code("farm", pin)' in farm
+    check("6 assist_labels 未被误替换（否则 NameError）", not bad)
+
+    # --- 7. helper 运行时逻辑 ---
+    # 新上游只有 outdate/jd_jdg 仍带硬编码作者码，helper 注入在这份脚本上验证。
+    helper = extract_helper(decrypted["jd_jdg"])
+    ns = make_helper_ns(helper, CK_PINS)
+    f = ns["my_invite_code"]
+
+    def code_of(activity, pin):
+        return f(activity, pin)
+
+    # CK 最后账号不是当前运行账号 -> 取最后账号的码
+    expect = cfg["farm"][LAST]
+    got = code_of("farm", SECOND)
+    check("7a farm: 非最后账号运行 -> 取最后账号码", got == expect, "%s == %s" % (got, expect))
+
+    # CK 最后账号自己运行 -> 往前找到倒数第二个
+    expect = cfg["farm"][SECOND]
+    got = code_of("farm", LAST)
+    check("7b farm: 最后账号自己运行 -> 倒数第二个码", got == expect, "%s == %s" % (got, expect))
+
+    # 倒数第二个自己运行 -> 取最后账号（因为最后不是自己）
+    expect = cfg["farm"][LAST]
+    got = code_of("farm", SECOND)
+    check("7c farm: 倒数第二自己运行 -> 最后账号码", got == expect)
+
+    # JDG: 最后账号无码 -> 从后往前找最近的
+    got_jdg = code_of("jdg", LAST)
+    jdg_has = any(got_jdg == v for k, v in cfg["jdg"].items() if k != LAST)
+    check("7d jdg: 最后无码 -> 往前找有码的", bool(got_jdg) and jdg_has, got_jdg)
+
+    # 种豆得豆无码 -> 空
+    check("7e plant: 无码 -> 空字符串", code_of("plant", SECOND) == "")
+
+    # 绝不回落作者码：遍历所有活动 x 所有账号
+    violated = []
+    for activity in ("farm", "fish", "jdg", "xpjb", "plant", "flu", "ttgjd"):
+        for pin in CK_PINS + ["", "unknown"]:
+            v = code_of(activity, pin)
+            for author in AUTHOR_CODES:
+                if author and v == author:
+                    violated.append((activity, pin))
+    check("7f 任何情况都不返回作者码", not violated, str(violated[:5]))
+
+    # --- 8. JSON 热重载 ---
+    data = json.load(open(cfg_path, encoding="utf-8"))
+    fake = "TESTCODE_after_edit_123"
+    data["farm"][SECOND] = fake
+    with open(cfg_path, "w", encoding="utf-8") as handle:
+        json.dump(data, handle, ensure_ascii=False)
+    mtime = os.path.getmtime(cfg_path) + 5
+    os.utime(cfg_path, (mtime, mtime))
+    got = code_of("farm", LAST)  # 最后账号自己 -> 倒数第二 -> 应读到新值
+    check("8 JSON 热重载（改配置不用重打补丁）", got == fake, "%s == %s" % (got, fake))
+    # 还原配置，避免影响后续（虽然沙箱会删）
+    shutil.copy2(os.path.join(HERE, "patch_invite_codes.json"), cfg_path)
+
+    # --- 9. 幂等性 ---
+    r2 = run_patch(scripts, sub)
+    check("9a 重复 patch 退出码 0", r2.returncode == 0)
+    check("9b 重复 patch 不再注入（new=0 migrated=0）",
+          "OK patched %d/%d present payload(s)" % (expected, expected) in r2.stdout
+          and "new=0 migrated=0" in r2.stdout,
+          r2.stdout.strip()[-120:])
+
+    # --- 10. 旧版 helper 名迁移（类方法里的 __xxx 会被名称修饰导致 NameError）---
+    sys.path.insert(0, HERE)
+    import patch_payload as pp
+    old_src = 'class FishClient:\n    def help(self):\n        return __my_invite_code("fish", "pin")\n'
+    migrated, ch = pp.patch_source(old_src, pp.PLANS["task_fish.py.bin"], cfg_path)
+    check("10a 旧名 __my_invite_code 被迁移", "rename-helper" in ch and "__my_invite_code" not in migrated)
+    check("10b 迁移后为 my_invite_code", "my_invite_code(" in migrated)
+    try:
+        compile(migrated, "m", "exec")
+        compiled = True
+    except SyntaxError:
+        compiled = False
+    check("10c 迁移后语法可编译", compiled)
+
+    # --- 11. CK 顺序动态读取：helper 自己 import ready_accounts ---
+    import types
+    fake_ac = types.ModuleType("account_common")
+    dynamic_pins = ["pinA", "pinB", "pinC"] + CK_PINS[-1:]
+    fake_ac.ready_accounts = lambda: [types.SimpleNamespace(pt_pin=p) for p in dynamic_pins]
+    old_ac = sys.modules.get("account_common")
+    sys.modules["account_common"] = fake_ac
+    try:
+        ns2 = make_helper_ns(helper, CK_PINS)
+        order = ns2["_my_order"]()
+        check("11a 动态读 ready_accounts 的 CK 顺序",
+              order == dynamic_pins, "%s == %s" % (order, dynamic_pins))
+        # 当前账号是第一个 -> 应取动态顺序最后一个的码
+        code = ns2["my_invite_code"]("farm", dynamic_pins[0])
+        check("11b 动态顺序下账号1取最后账号码",
+              code == cfg["farm"][dynamic_pins[-1]], code)
+    finally:
+        if old_ac is None:
+            sys.modules.pop("account_common", None)
+        else:
+            sys.modules["account_common"] = old_ac
+
+    # --- 12. cache 自动同步邀请码 ---
+    cache_dir = os.path.join(sub, "cache")
+    os.makedirs(cache_dir, exist_ok=True)
+    new_code = "NEW_FARM_CODE_123"
+    manual_key = "manual_added_pin"
+    manual_code = "MANUAL_CODE_999"
+    json.dump({LAST: new_code, "new_pin_x": "CODEX"},
+              open(os.path.join(cache_dir, "farm_invite.json"), "w", encoding="utf-8"))
+    # 手动加一项，验证不被删除
+    cfg_now = json.load(open(cfg_path, encoding="utf-8"))
+    cfg_now["farm"][manual_key] = manual_code
+    json.dump(cfg_now, open(cfg_path, "w", encoding="utf-8"), ensure_ascii=False)
+
+    r3 = run_patch(scripts, sub, ("--dry-run",))
+    cfg_after_dry = json.load(open(cfg_path, encoding="utf-8"))
+    check("12a dry-run 不写 JSON", cfg_after_dry["farm"].get(LAST) != new_code)
+    check("12b dry-run 报告 cache 变更", "DRY   cache sync farm/" in r3.stdout, r3.stdout[-120:])
+
+    r4 = run_patch(scripts, sub)
+    cfg_after = json.load(open(cfg_path, encoding="utf-8"))
+    check("12c 变化的码已更新", cfg_after["farm"].get(LAST) == new_code)
+    check("12d 新增的 pin 已加入", cfg_after["farm"].get("new_pin_x") == "CODEX")
+    check("12e 手动加的码未被删除", cfg_after["farm"].get(manual_key) == manual_code)
+    check("12f 日志记录 cache sync", "cache sync" in r4.stdout)
+
+    # --- 13. account_common 上游变化 -> 拒绝补丁并报错 ---
+    tmp2, scripts2, sub2 = build_sandbox()
+    tmp_root[0] = tmp2
+    with open(os.path.join(scripts2, "baseline", "account_common.py"), "a", encoding="utf-8") as fh:
+        fh.write("\n# upstream changed\n")
+    r5 = run_patch(scripts2, sub2)
+    check("13a 上游变化后退出码非 0", r5.returncode != 0, "实际 %d" % r5.returncode)
+    check("13b 上游变化后明确报错并跳过全部 patch",
+          "account_common.py.bin 跳过全部 patch" in r5.stdout
+          and "changed" in r5.stdout, r5.stdout[-300:])
+    check("13c 上游变化后未写回 account_common",
+          "__daidai_ready_accounts_env_first" not in decrypt_blob(sub2, "account_common"))
+    shutil.rmtree(tmp2, ignore_errors=True)
+
+    # --- 14. 基线缺失 -> 拒绝补丁并报错 ---
+    tmp3, scripts3, sub3 = build_sandbox()
+    tmp_root[0] = tmp3
+    os.remove(os.path.join(scripts3, "baseline", "account_common.py"))
+    r6 = run_patch(scripts3, sub3)
+    check("14a 基线缺失退出码非 0", r6.returncode != 0, "实际 %d" % r6.returncode)
+    check("14b 基线缺失明确报错并跳过全部 patch",
+          "no-baseline" in r6.stdout and "跳过全部 patch" in r6.stdout,
+          r6.stdout[-300:])
+    shutil.rmtree(tmp3, ignore_errors=True)
+
+    # --- 15. 旧版只有 env-first 的文件 -> 自动补齐 wecom 补丁 ---
+    tmp4, scripts4, sub4 = build_sandbox()
+    tmp_root[0] = tmp4
+    sys.path.insert(0, scripts4)
+    import patch_payload as pp2
+    if "patch_payload" in sys.modules:
+        del sys.modules["patch_payload"]
+    with open(os.path.join(scripts4, "baseline", "account_common.py"), encoding="utf-8", newline="") as fh:
+        base4 = fh.read()
+    first_stage = pp2._account_stages(base4)[1]
+    sys.path.insert(0, sub4)
+    from _aes import encrypt as enc4
+    from _key import KEY as KEY4
+    with open(os.path.join(sub4, "_payload", "account_common.py.bin"), "wb") as fh:
+        fh.write(enc4(KEY4, first_stage.encode("utf-8")))
+    r7 = run_patch(scripts4, sub4)
+    check("15a 旧补丁文件补齐退出码 0", r7.returncode == 0, r7.stderr.strip()[:120])
+    upgraded = decrypt_blob(sub4, "account_common")
+    check("15b 补齐含 wecom 渠道", '"pushplus", "bark", "wecom"' in upgraded)
+    check("15c 补齐后幂等", "__daidai_wecom_robot_notify" in upgraded
+          and "__daidai_ready_accounts_env_first" in upgraded)
+    shutil.rmtree(tmp4, ignore_errors=True)
+    tmp_root[0] = tmp
+
+    print("=" * 60)
+    print("结果: PASS=%d FAIL=%d" % (PASS, FAIL))
+    if KEEP:
+        print("沙箱保留: " + tmp)
+    else:
+        shutil.rmtree(tmp, ignore_errors=True)
+        print("沙箱已清理")
+    return 0 if FAIL == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

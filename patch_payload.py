@@ -1,0 +1,915 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+拉取后钩子：解密 payload -> 把「作者助力码」替换成「从 patch_invite_codes.json 取自己的码」-> 重新加密写回。
+
+助力码放在本脚本同目录的 patch_invite_codes.json（活动 -> {pin: 邀请码}）。
+运行时规则：按 CK 顺序从最后一个账号往前找，跳过当前正在运行的账号，
+取第一个有自己码的账号（最后是自己就落到倒数第二个）。绝不回退到脚本作者写死的码，
+一个都没找到就返回空字符串，由原脚本的 add()/assist() 自然跳过。
+json 按 mtime 实时重载，改配置不用重新打补丁。
+
+呆呆面板「拉取后钩子」Shell 配置。脚本自带子目录，配置和基线都在脚本同目录：
+    /ql/data/scripts/jd_patch/
+        patch_payload.py          本脚本
+        patch_invite_codes.json   自己的助力码配置（cache 扫描结果也写这里）
+        patch_payload.log         运行日志
+        baseline/account_common.py   account_common.py 的原始明文基线
+    python3 /ql/data/scripts/jd_patch/patch_payload.py "$SUB_DIR"
+
+本地预览（不写回）：
+    python jd_patch/patch_payload.py <订阅目录> --dry-run
+"""
+import datetime
+import json
+import os
+import re
+import sys
+
+# 面板按 UTF-8 读取 hook 输出；中文 Windows 下 Python 默认按 CP936 写 stdout，
+# 直接 print 会在面板里变成黑菱形。这里固定成 UTF-8，日志文件本来也是 UTF-8。
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
+CONFIG_NAME = "patch_invite_codes.json"
+LOG_NAME = "patch_payload.log"
+MARK = "__my_invite_helper"
+
+# account_common.py 的基线补丁。基线文件放在脚本同目录的 baseline/ 下。
+# 只有当前原文与基线完全一致才打补丁；上游改了 account_common.py 就跳过并报错。
+ACCOUNT_PAYLOAD = "account_common.py.bin"
+ACCOUNT_BASELINE = os.path.join("baseline", "account_common.py")
+
+# 按顺序叠加的补丁块。每块是一组 (原文, 新文)，整块里的每处都必须在基线中唯一命中。
+# 新增补丁直接往列表末尾加即可：已打过前几项的旧文件会自动补齐到最终状态。
+ACCOUNT_PATCHES = [
+    {
+        "name": "ready-accounts-env-first",
+        "mark": "__daidai_ready_accounts_env_first",
+        "blocks": [(
+            '''    from_env = raw is None
+    # JD_COOKIE_KEEP_PARAMS=1 时不裁（详见 _keep_cookie_params 的说明）
+    shrink_from_env = from_env and not _keep_cookie_params()
+    if raw is None:
+        values = _ql_cookie_values()
+        if len(values) > 1:
+            print(f"从青龙读取了 {len(values)} 条启用的 JD_COOKIE")
+            profiles = _apply_pin_limit(_ready_account_list(values, shrink_from_env))
+            if profiles and start_author:
+                _start_author_tasks()
+            return profiles
+        raw = values[0] if values else os.environ.get("JD_COOKIE", "")
+''',
+            '''    # __daidai_ready_accounts_env_first: 按账号并发时每个进程只注入自己那个账号，
+    # 必须优先用环境变量；直接读库会让所有进程都从第一个账号开始跑。
+    from_env = raw is None
+    # JD_COOKIE_KEEP_PARAMS=1 时不裁（详见 _keep_cookie_params 的说明）
+    shrink_from_env = from_env and not _keep_cookie_params()
+    if raw is None:
+        env_raw = (os.environ.get("JD_COOKIE") or "").strip()
+        if env_raw:
+            raw = env_raw
+        else:
+            values = _ql_cookie_values()
+            if len(values) > 1:
+                print(f"从青龙读取了 {len(values)} 条启用的 JD_COOKIE")
+                profiles = _apply_pin_limit(_ready_account_list(values, shrink_from_env))
+                if profiles and start_author:
+                    _start_author_tasks()
+                return profiles
+            raw = values[0] if values else ""
+''',
+        )],
+    },
+    {
+        "name": "wecom-robot-notify",
+        "mark": "__daidai_wecom_robot_notify",
+        "blocks": [
+            ('NOTIFY_CHANNEL_TYPES = {"pushplus", "bark"}',
+             'NOTIFY_CHANNEL_TYPES = {"pushplus", "bark", "wecom"}  # __daidai_wecom_robot_notify'),
+            ('    return "Bark" if kind == "bark" else "Push++"',
+             '    return "Bark" if kind == "bark" else ("企业微信" if kind == "wecom" else "Push++")'),
+            ('        if _is_main_channel(item["name"]):',
+             '        if _is_main_channel(item["name"]) or item["type"] == "wecom":'),
+        ],
+    },
+    {
+        "name": "conc-stagger",
+        "mark": "__daidai_conc_stagger",
+        "blocks": [
+            ('''def _apply_pin_limit(profiles: List[DeviceProfile]) -> List[DeviceProfile]:
+    selected = _selected_pins()
+    if selected is None:
+        return profiles
+    return [item for item in profiles if unquote(item.pt_pin or "") in selected]
+
+
+def ready_accounts(raw: Optional[str] = None, *, start_author: bool = True) -> List[DeviceProfile]:
+''',
+             '''def _apply_pin_limit(profiles: List[DeviceProfile]) -> List[DeviceProfile]:
+    selected = _selected_pins()
+    if selected is None:
+        return profiles
+    return [item for item in profiles if unquote(item.pt_pin or "") in selected]
+
+
+# __daidai_conc_stagger: conc 时按账号在本次选中列表里的位置错峰，默认 15 秒。
+# 只延迟脚本真正开始干活的时间；框架拉起进程的时刻不由脚本控制。
+_CONC_STAGGER_DONE = False
+
+
+def _conc_selected_numbers() -> List[int]:
+    """从当前任务的 command 里解析 conc <ENV> <spec> 选中的账号序号。"""
+    task_id = (os.environ.get("DAIDAI_TASK_ID") or "").strip()
+    if not task_id.isdigit():
+        return []
+    scripts_dir = (os.environ.get("DAIDAI_SCRIPTS_DIR") or "").strip()
+    candidates = []
+    if scripts_dir:
+        candidates.append(os.path.join(os.path.dirname(scripts_dir), "daidai.db"))
+    for path in _daidai_db_candidates():
+        if path not in candidates:
+            candidates.append(path)
+    command = ""
+    for path in candidates:
+        if not os.path.isfile(path):
+            continue
+        try:
+            conn = _sqlite_readonly(path)
+            try:
+                row = conn.execute("select command from tasks where id = ?", (int(task_id),)).fetchone()
+            finally:
+                conn.close()
+        except Exception:
+            continue
+        if row and row[0]:
+            command = str(row[0])
+            break
+    matched = re.search(r"(?:^|\\s)conc\\s+\\S+\\s+([^\\s]+)", command)
+    if not matched:
+        return []
+    spec = matched.group(1)
+    if "-" in spec:
+        parts = spec.split("-", 1)
+        if not all(part.isdigit() for part in parts):
+            return []
+        start, end = int(parts[0]), int(parts[1])
+        if end < start:
+            return []
+        return list(range(start, end + 1))
+    numbers = []
+    for part in re.split(r"[,，]", spec):
+        part = part.strip()
+        if part.isdigit():
+            numbers.append(int(part))
+    return numbers
+
+
+def _conc_stagger_delay() -> float:
+    """conc 时按账号在本次选中列表里的位置错峰；每个进程只延迟一次。"""
+    global _CONC_STAGGER_DONE
+    if _CONC_STAGGER_DONE:
+        return 0.0
+    _CONC_STAGGER_DONE = True
+    if (os.environ.get("TASK_EXEC_MODE") or "").strip().lower() != "conc":
+        return 0.0
+    raw_seconds = (os.environ.get("JD_CONC_STAGGER_SECONDS") or "15").strip()
+    try:
+        seconds = float(raw_seconds)
+    except ValueError:
+        seconds = 15.0
+    if seconds <= 0:
+        return 0.0
+    number_raw = (os.environ.get("TASK_ACCOUNT_NUMBER") or os.environ.get("TASK_ACCOUNT_SPEC") or "").strip()
+    if not number_raw.isdigit():
+        return 0.0
+    selected = _conc_selected_numbers()
+    number = int(number_raw)
+    if number not in selected:
+        return 0.0
+    return selected.index(number) * seconds
+
+
+def ready_accounts(raw: Optional[str] = None, *, start_author: bool = True) -> List[DeviceProfile]:
+'''),
+            ('''    # 必须优先用环境变量；直接读库会让所有进程都从第一个账号开始跑。
+    from_env = raw is None
+''',
+             '''    # 必须优先用环境变量；直接读库会让所有进程都从第一个账号开始跑。
+    _stagger_seconds = _conc_stagger_delay()
+    if _stagger_seconds > 0:
+        print(f"并发错峰：等待 {_stagger_seconds:g} 秒后开始")
+        time.sleep(_stagger_seconds)
+    from_env = raw is None
+'''),
+        ],
+    },
+    {
+        "name": "conc-stagger-all-accounts",
+        "mark": "__daidai_conc_stagger_all",
+        "blocks": [
+            ('''    matched = re.search(r"(?:^|\\s)conc\\s+\\S+\\s+([^\\s]+)", command)
+    if not matched:
+        return []
+    spec = matched.group(1)
+''',
+             '''    # __daidai_conc_stagger_all: conc 不带序号时按全部账号处理
+    matched = re.search(r"(?:^|\\s)conc\\s+(\\S+)(?:\\s+([^\\s]+))?", command)
+    if not matched:
+        return []
+    spec = matched.group(2)
+    if not spec:
+        return None
+'''),
+            ('''    selected = _conc_selected_numbers()
+    number = int(number_raw)
+    if number not in selected:
+        return 0.0
+    return selected.index(number) * seconds
+''',
+             '''    selected = _conc_selected_numbers()
+    number = int(number_raw)
+    if selected is None:
+        return max(0, number - 1) * seconds
+    if number not in selected:
+        return 0.0
+    return selected.index(number) * seconds
+'''),
+        ],
+    },
+    {
+        "name": "conc-entry-fanout",
+        "mark": "__daidai_conc_entry_fanout",
+        "blocks": [
+            ('''    return selected.index(number) * seconds
+
+
+def ready_accounts(raw: Optional[str] = None, *, start_author: bool = True) -> List[DeviceProfile]:
+''',
+             '''    return selected.index(number) * seconds
+
+
+# __daidai_conc_entry_fanout: JD_CONC_ALL 开启后脚本入口默认 fanout，JD_CONC_EXCLUDE 可排除短任务。
+# 默认完全不启用；框架 conc 和已经 fanout 出来的子进程都会跳过，避免重复并发。
+_CONC_FANOUT_CHILDREN = []
+
+
+def _conc_env_flag(name: str) -> bool:
+    return (os.environ.get(name) or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _conc_script_excluded() -> bool:
+    script = os.path.basename(sys.argv[0] or "")
+    stem = os.path.splitext(script)[0]
+    raw = os.environ.get("JD_CONC_EXCLUDE", "")
+    names = [item.strip() for item in re.split(r"[,\\s]+", raw) if item.strip()]
+    if not names:
+        return False
+    return script in names or stem in names
+
+
+def _conc_kill_children() -> None:
+    for proc in list(_CONC_FANOUT_CHILDREN):
+        try:
+            if proc.poll() is not None:
+                continue
+            if os.name == "nt":
+                subprocess.run(
+                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                )
+            else:
+                proc.terminate()
+        except Exception:
+            pass
+
+
+def _conc_signal_exit(signum, frame) -> None:
+    _conc_kill_children()
+    raise SystemExit(1)
+
+
+def _conc_pump(prefix: str, stream) -> None:
+    try:
+        for line in iter(stream.readline, ""):
+            end = "" if line.endswith("\\n") else "\\n"
+            print(f"{prefix} {line}", end=end, flush=True)
+    finally:
+        try:
+            stream.close()
+        except Exception:
+            pass
+
+
+def _conc_entry_fanout() -> None:
+    """入口 fanout：把当前进程拆成多个单账号子进程；不启用时立即返回。"""
+    if not _conc_env_flag("JD_CONC_ALL"):
+        return
+    if _conc_script_excluded():
+        return
+    if (os.environ.get("TASK_EXEC_MODE") or "").strip().lower() == "conc":
+        return
+    if (os.environ.get("JD_CONC_CHILD") or "").strip() == "1":
+        return
+    raw = (os.environ.get("JD_COOKIE") or "").strip()
+    if not raw:
+        return
+    cookies = _panel_cookie_values(raw)
+    if len(cookies) <= 1:
+        return
+    try:
+        interval = float((os.environ.get("JD_CONC_STAGGER_SECONDS") or "15").strip())
+    except ValueError:
+        interval = 15.0
+    if interval < 0:
+        interval = 0.0
+    script = sys.argv[0]
+    if not script:
+        return
+    print(f"[按账号并发] 脚本入口 fanout：{os.path.basename(script)} 共 {len(cookies)} 个账号，间隔 {interval:g} 秒", flush=True)
+    atexit.register(_conc_kill_children)
+    try:
+        signal.signal(signal.SIGTERM, _conc_signal_exit)
+        signal.signal(signal.SIGINT, _conc_signal_exit)
+    except Exception:
+        pass
+    processes = []
+    for index, cookie in enumerate(cookies, 1):
+        child_env = os.environ.copy()
+        child_env["JD_COOKIE"] = cookie
+        child_env["TASK_EXEC_MODE"] = "conc"
+        child_env["TASK_ENV_NAME"] = "JD_COOKIE"
+        child_env["TASK_ACCOUNT_NUMBER"] = str(index)
+        child_env["TASK_ACCOUNT_SPEC"] = str(index)
+        child_env["JD_CONC_CHILD"] = "1"
+        child_env["JD_CONC_STAGGER_SECONDS"] = "0"
+        if interval > 0 and index > 1:
+            time.sleep(interval)
+        label = f"[JD_COOKIE#{index}]"
+        print(f"{label} 开始执行", flush=True)
+        proc = subprocess.Popen(
+            [sys.executable, script] + list(sys.argv[1:]),
+            env=child_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
+        _CONC_FANOUT_CHILDREN.append(proc)
+        processes.append((index, proc))
+        threading.Thread(target=_conc_pump, args=(label, proc.stdout), daemon=True).start()
+    exit_code = 0
+    for _, proc in processes:
+        code = proc.wait()
+        if code and exit_code == 0:
+            exit_code = code
+    raise SystemExit(exit_code)
+
+
+def ready_accounts(raw: Optional[str] = None, *, start_author: bool = True) -> List[DeviceProfile]:
+'''),
+            ('''    _stagger_seconds = _conc_stagger_delay()
+''',
+             '''    _conc_entry_fanout()
+    _stagger_seconds = _conc_stagger_delay()
+'''),
+        ],
+    },
+    {
+        "name": "conc-entry-fanout-cookie-split",
+        "mark": "__daidai_conc_entry_fanout_cookie_split",
+        "blocks": [
+            ('''    cookies = _panel_cookie_values(raw)
+''',
+             '''    # __daidai_conc_entry_fanout_cookie_split: 面板用单个 & 拼接账号，不能用只认 && 的拆分函数。
+    cookies = _cookie_pieces(raw)
+'''),
+        ],
+    },
+]
+
+# 订阅 cache 下的邀请码文件 -> patch_invite_codes.json 里的活动键
+CACHE_TO_ACTIVITY = {
+    "farm_invite.json": "farm",
+    "fish_invite.json": "fish",
+    "jdg_invite.json": "jdg",
+    "qqg_invite.json": "qqg",
+    "xpjb_invite.json": "xpjb",
+    "ttgjd_invite.json": "ttgjd",
+    "plant_invite.json": "plant",
+}
+
+_LOG_PATH = None
+
+
+def log(message):
+    """同时输出到 stdout（面板可能捕获）和同目录日志文件（必定可查）。"""
+    line = "[%s] %s" % (datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), message)
+    print(line, flush=True)
+    if _LOG_PATH:
+        try:
+            with open(_LOG_PATH, "a", encoding="utf-8") as handle:
+                handle.write(line + "\n")
+        except OSError:
+            pass
+
+
+def sync_invite_cache(root, config_path, dry_run):
+    """把订阅 cache 下各 *_invite.json 的最新邀请码合并进 patch_invite_codes.json。
+    只新增/更新变化的 pin，不删除已有项（手动补的码不会被覆盖掉）。"""
+    try:
+        with open(config_path, "r", encoding="utf-8") as handle:
+            cfg = json.load(handle)
+    except (OSError, ValueError) as exc:
+        log("SKIP cache sync: 读取配置失败 %s" % exc)
+        return
+
+    cache_dir = os.path.join(root, "cache")
+    changes = []
+    for filename, activity in CACHE_TO_ACTIVITY.items():
+        path = os.path.join(cache_dir, filename)
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        codes = {}
+        for pin, code in data.items():
+            text = str(code or "").strip()
+            if pin and text:
+                codes[str(pin)] = text
+        if not codes:
+            continue
+        target = cfg.setdefault(activity, {})
+        for pin, code in codes.items():
+            if target.get(pin) != code:
+                changes.append((activity, pin, target.get(pin, ""), code))
+                target[pin] = code
+
+    if not changes:
+        log("OK cache sync: 邀请码无变化")
+        return
+    for activity, pin, old, new in changes:
+        log("%s cache sync %s/%s: %s -> %s" % (
+            "DRY  " if dry_run else "UPDATE", activity, pin, old or "(空)", new))
+    if dry_run:
+        return
+    temporary = config_path + ".tmp"
+    with open(temporary, "w", encoding="utf-8", newline="\n") as handle:
+        json.dump(cfg, handle, ensure_ascii=False, indent=2)
+        handle.write("\n")
+    os.replace(temporary, config_path)
+    log("OK cache sync: 更新 %d 个邀请码 -> %s" % (len(changes), os.path.basename(config_path)))
+
+
+# 目标 payload -> 活动名、作者常量赋值行正则、作者码字面值、使用点替换列表
+# author_value 用于在整篇源码里清除作者码（含注释里的字面值），常量符号保留为空串避免 NameError。
+PLANS = {
+    "task_farm.py.bin": {
+        "activity": "farm",
+        "const": r'(?m)^FARM_INVITE_CODE\s*=\s*["\'][^"\']*["\']',
+        "author_value": "ycXdOaS1kgrIDBRVL8ygeON8g1KRpQqsYQ",
+        "uses": [
+            (r'(?m)^(\s*if help_author:\s*\n\s*add\()FARM_INVITE_CODE(\))', r'\g<1>my_invite_code("farm", pin)\g<2>'),
+        ],
+    },
+    "task_fish.py.bin": {
+        "activity": "fish",
+        "const": r'(?m)^FISH_INVITE_CODE\s*=\s*["\'][^"\']*["\']',
+        "author_value": "Y9UY7X4B",
+        "uses": [
+            (r'(\bself\.assist\()FISH_INVITE_CODE(\))', r'\g<1>my_invite_code("fish", self.pin)\g<2>'),
+        ],
+    },
+    "jd_jdtjnc.py.bin": {
+        "activity": "farm",
+        "const": r'(?m)^FARM_INVITE_CODE\s*=\s*["\'][^"\']*["\']',
+        "author_value": "ycXdOaS1kgrIDBRVL8ygeON8g1KRpQqsYQ",
+        "uses": [
+            (r'codes = \[FARM_INVITE_CODE\] if help_author else \[\]',
+             r'codes = [my_invite_code("farm", name)] if help_author else []'),
+        ],
+    },
+    "jd_byzl.py.bin": {
+        "activity": "fish",
+        "const": r'(?m)^FISH_INVITE_CODE\s*=\s*["\'][^"\']*["\']',
+        "author_value": "Y9UY7X4B",
+        "uses": [
+            (r'(add\("作者", )FISH_INVITE_CODE(\))', r'\g<1>my_invite_code("fish", pin)\g<2>'),
+        ],
+    },
+    "jd_zddd.py.bin": {
+        "activity": "plant",
+        "const": r'(?m)^PLANT_INVITE_CODE\s*=\s*["\'][^"\']*["\']',
+        "author_value": "k4nwhm7pyobk3lcwbxrdumc7pbo3ri4d2kndxty",
+        "uses": [
+            (r'(add\("作者", )PLANT_INVITE_CODE(\))', r'\g<1>my_invite_code("plant", pin)\g<2>'),
+        ],
+    },
+    "jd_xpjb.py.bin": {
+        "activity": "xpjb",
+        "const": r'(?m)^XPJB_SHARE_UUID\s*=\s*["\'][^"\']*["\']',
+        "author_value": "a5d6ba7fe72e4140b61764b8823721a7",
+        "uses": [
+            (r'(add\("作者", )XPJB_SHARE_UUID(\))', r'\g<1>my_invite_code("xpjb", pin)\g<2>'),
+        ],
+    },
+    "jd_jdg.py.bin": {
+        "activity": "jdg",
+        "const": r'(?m)^JDG_INVITER\s*=\s*["\'][^"\']*["\']',
+        "author_value": "U6CCS6_Xt7kyH70MP38d1N71xK13FESr-NYSjrh1zMk",
+        "uses": [
+            (r'(add\("作者", )JDG_INVITER(\))', r'\g<1>my_invite_code("jdg", pin)\g<2>'),
+        ],
+    },
+    "jd_qqg.py.bin": {
+        "activity": "qqg",
+        "const": r'(?m)^QQG_INVITER\s*=\s*["\'][^"\']*["\']',
+        "author_value": "U6CCS6_Xt7kyH70MP38d1N71xK13FESr-NYSjrh1zMk",
+        "uses": [
+            (r'(add\("作者", )QQG_INVITER(\))', r'\g<1>my_invite_code("qqg", pin)\g<2>'),
+        ],
+    },
+    "jd_ttgjd.py.bin": {
+        "activity": "ttgjd",
+        "const": r'(?m)^TTGJD_INVITER\s*=\s*["\'][^"\']*["\']',
+        "author_value": "U6CCS6_Xt7kyH70MP38d1N71xK13FESr-NYSjrh1zMk",
+        "uses": [
+            (r'("inviter": )TTGJD_INVITER(,)', r'\g<1>my_invite_code("ttgjd", getattr(self, "pin", ""))\g<2>'),
+        ],
+    },
+}
+
+# 新上游把作者码改成服务器下发，脚本里不再有硬编码常量可清。
+# 统一关掉 author_open()，所有走 author_code() 的脚本就都不会助力作者。
+SIMPLE_MARK = "__daidai_no_author_assist"
+SIMPLE_PATCHES = {
+    "author_tasks.py.bin": [
+        ("def author_open(activity: str, default_open: bool) -> bool:\n",
+         "def author_open(activity: str, default_open: bool) -> bool:\n"
+         "    return False  # __daidai_no_author_assist\n"),
+    ],
+}
+
+
+def patch_simple_source(src, name):
+    """对没有作者码常量的公共模块做定点补丁。"""
+    changes = []
+    for old, new in SIMPLE_PATCHES.get(name, []):
+        if SIMPLE_MARK in src:
+            break
+        if src.count(old) != 1:
+            continue
+        src = src.replace(old, new, 1)
+        changes.append("no-author-assist")
+    return src, changes
+
+HELPER = '''\n# ==== {mark} begin: 从 JSON 取自己的助力码，绝不回落作者码 ====
+import json as _my_json
+import os as _my_os
+import re as _my_re
+from urllib.parse import unquote as _my_unquote
+
+_MY_CODE_FILE = {config_path!r}
+_MY_CODE_CACHE = {{}}
+_MY_CODE_MTIME = None
+
+
+def _my_pin(cookie):
+    m = _my_re.search(r"pt_pin=([^;\\s]+)", str(cookie or ""), flags=_my_re.I)
+    return _my_unquote(m.group(1)) if m else ""
+
+
+def _my_order():
+    """CK 顺序。动态读面板数据库的 ready_accounts（不依赖脚本是否 import 过它），
+    JSON 的 _ck顺序 只作兜底，最后才用环境变量。"""
+    try:
+        from account_common import ready_accounts as _ra
+        pins = [p.pt_pin for p in _ra()]
+        if pins:
+            return pins
+    except Exception:
+        pass
+    pins = [str(p or "").strip() for p in (_my_data().get("_ck顺序") or [])]
+    pins = [p for p in pins if p]
+    if pins:
+        return pins
+    raw = _my_os.environ.get("JD_COOKIE", "") or ""
+    return [_my_pin(part) for part in _my_re.split(r"[&\\r\\n]+|(?<=;)(?=pt_key=)", raw) if _my_pin(part)]
+
+
+def _my_data():
+    """运行时读 JSON，mtime 变了就重载，改配置不用重新打补丁。"""
+    global _MY_CODE_CACHE, _MY_CODE_MTIME
+    try:
+        mtime = _my_os.path.getmtime(_MY_CODE_FILE)
+    except OSError:
+        return _MY_CODE_CACHE
+    if _MY_CODE_MTIME != mtime:
+        try:
+            with open(_MY_CODE_FILE, "r", encoding="utf-8") as handle:
+                _MY_CODE_CACHE = _my_json.load(handle)
+        except (OSError, ValueError):
+            pass
+        _MY_CODE_MTIME = mtime
+    return _MY_CODE_CACHE
+
+
+def my_invite_code(activity, current_pin=""):
+    """CK 顺序从最后一个往前，跳过当前号，取第一个有自己码的账号；取不到返回空，绝不用作者码。"""
+    data = _my_data().get(activity) or {{}}
+    pins = list(_my_order())
+    current = str(current_pin or "").strip()
+    forced = str(data.get("_target", "") or "").strip()
+    if forced:
+        pins = [forced] + [p for p in pins if p != forced]
+    for pin in reversed(pins):
+        if pin and pin == current:
+            continue
+        code = str(data.get(pin, "") or "").strip()
+        if code:
+            return code
+    return ""
+
+
+# ==== {mark} end ====\n'''
+
+
+def patch_source(src, plan, config_path):
+    """清作者码、注入 helper、替换使用点；已打补丁的做旧名迁移后跳过。"""
+    # 迁移：旧版 helper 名字以双下划线开头，在类方法里会被 Python 名称修饰成
+    # _类名__my_invite_code 而找不到。改成 my_invite_code 后模块级与类内都可见。
+    OLD_NAME = "__my_invite" + "_code"
+    NEW_NAME = "my_invite_code"
+    renamed = OLD_NAME in src
+    if renamed:
+        src = src.replace(OLD_NAME, NEW_NAME)
+
+    if MARK in src:
+        # 已打补丁：把 helper 整段升级到当前版本（逻辑改动可自动同步），
+        # 同时处理旧函数名迁移。
+        new_helper = HELPER.format(mark=MARK, config_path=config_path).strip("\n")
+        begin_marker = "# ==== " + MARK + " begin"
+        end_marker = "# ==== " + MARK + " end ===="
+        a = src.find(begin_marker)
+        b = src.find(end_marker)
+        upgrades = []
+        if a >= 0 and b >= 0:
+            b += len(end_marker)
+            if src[a:b] != new_helper:
+                src = src[:a] + new_helper + src[b:]
+                upgrades.append("upgrade-helper")
+        if renamed:
+            upgrades.append("rename-helper")
+        return src, upgrades
+
+    if renamed:
+        return src, ["rename-helper"]
+
+    changed = []
+    const_pattern = plan["const"]
+    matched = re.search(const_pattern, src)
+    if not matched:
+        return src, []
+
+    # 作者写死的码一律清空为 ""，整篇源码（含注释）都清除该字面值。
+    line = matched.group(0)
+    name = line.split("=", 1)[0].strip()
+    src = src[: matched.start()] + name + ' = ""' + src[matched.end() :]
+    author_value = plan["author_value"]
+    if author_value:
+        src = src.replace(author_value, "")
+    changed.append("clear-const")
+
+    for pattern, repl in plan["uses"]:
+        src, count = re.subn(pattern, repl, src)
+        if count:
+            changed.append(plan["activity"] + "x" + str(count))
+
+    helper = HELPER.format(mark=MARK, config_path=config_path)
+    matched = re.search(const_pattern, src)
+    if matched:
+        src = src[: matched.start()] + helper.lstrip("\n") + "\n" + src[matched.start() :]
+    else:
+        src = helper + src
+    changed.append("helper")
+    return src, changed
+
+
+def _account_stages(baseline_text):
+    """从基线依次叠加补丁，返回每个阶段的源码列表（含基线和最终态）。"""
+    stages = [baseline_text]
+    current = baseline_text
+    for patch in ACCOUNT_PATCHES:
+        for old, new in patch["blocks"]:
+            if current.count(old) != 1:
+                return None
+            current = current.replace(old, new, 1)
+        stages.append(current)
+    return stages
+
+
+def patch_account_source(src, baseline_text):
+    """基于基线给 account_common.py 打补丁。
+
+    返回 (new_source, status, detail)：
+      patched  - 命中基线或某个中间阶段，已补齐到最终补丁态
+      already  - 已是最终态，跳过
+      changed  - 与基线不一致，拒绝补丁（由调用方报错）
+      no-baseline / missing-block - 基线本身不可用，拒绝补丁
+    """
+    if baseline_text is None:
+        return src, "no-baseline", "缺少基线文件 " + ACCOUNT_BASELINE
+    stages = _account_stages(baseline_text)
+    if stages is None:
+        return src, "missing-block", "基线里找不到唯一的待替换代码块"
+    for index, stage in enumerate(stages):
+        if src != stage:
+            continue
+        if index == len(stages) - 1:
+            return src, "already", ""
+        applied = ",".join(item["name"] for item in ACCOUNT_PATCHES[:index]) or "基线"
+        return stages[-1], "patched", "从 %s 补齐到最终补丁态" % applied
+    return src, "changed", "account_common.py 与基线不一致，上游已改动"
+
+
+def main():
+    global _LOG_PATH
+    positional = [item for item in sys.argv[1:] if not item.startswith("--")]
+    dry_run = "--dry-run" in sys.argv
+    if not positional:
+        raise SystemExit("usage: patch_payload.py <sub_dir> [--dry-run]")
+
+    root = os.path.abspath(positional[0])
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    config_path = os.path.join(script_dir, CONFIG_NAME)
+    _LOG_PATH = os.path.join(script_dir, LOG_NAME)
+    if not os.path.isfile(config_path):
+        log("FAIL missing config: " + config_path)
+        raise SystemExit("missing " + config_path)
+
+    log("=== START dry_run=%s sub_dir=%s ===" % (dry_run, root))
+    sync_invite_cache(root, config_path, dry_run)
+    sys.path.insert(0, root)
+    from _aes import decrypt, encrypt
+    from _key import KEY
+
+    payload = os.path.join(root, "_payload")
+    if not os.path.isdir(payload):
+        log("FAIL no _payload under " + root)
+        raise SystemExit("no _payload under " + root)
+
+    blobs = sorted(
+        os.path.join(folder, name)
+        for folder, _, names in os.walk(payload)
+        for name in names
+        if name.endswith(".bin")
+    )
+    # 分母按环境里实际存在的目标 payload 计算（不同订阅版本文件数不同，避免误报 FAIL）
+    targets = set(PLANS) | set(SIMPLE_PATCHES) | {ACCOUNT_PAYLOAD}
+    present = sorted(set(os.path.basename(p) for p in blobs if os.path.basename(p) in targets))
+    missing = sorted(targets - set(present))
+    if missing:
+        log("NOTE absent payload(s) in this subscription: " + ", ".join(missing))
+
+    baseline_path = os.path.join(script_dir, ACCOUNT_BASELINE)
+    baseline_text = None
+    if os.path.isfile(baseline_path):
+        with open(baseline_path, "r", encoding="utf-8", newline="") as handle:
+            baseline_text = handle.read()
+    else:
+        log("ERROR 基线文件不存在: " + baseline_path)
+
+    # 前置校验：account_common.py 一旦与基线不符，整个 patch 过程都不做，直接报错退出。
+    # 避免上游改了代码后只补了一部分文件，留下半新半旧的订阅目录。
+    account_path = next((p for p in blobs if os.path.basename(p) == ACCOUNT_PAYLOAD), None)
+    account_pending = None
+    account_done = False
+    if account_path is not None:
+        with open(account_path, "rb") as handle:
+            account_blob = handle.read()
+        try:
+            account_source = decrypt(KEY, account_blob).decode("utf-8")
+        except Exception as exc:
+            log("ERROR account_common.py 解密失败: %s" % exc)
+            log("=== END FAIL ===")
+            return 1
+        account_new, account_status, account_detail = patch_account_source(account_source, baseline_text)
+        if account_status not in ("patched", "already"):
+            log("ERROR account_common.py.bin 跳过全部 patch: %s (%s)。"
+                "补丁可能失效，请检查基线 %s 与上游 account_common.py，确认后重新生成基线。"
+                % (account_status, account_detail, ACCOUNT_BASELINE))
+            log("=== END FAIL ===")
+            return 1
+        if account_status == "patched":
+            try:
+                compile(account_new, account_path, "exec")
+            except SyntaxError as exc:
+                log("ERROR account_common.py 补丁后语法错误: %s" % exc)
+                log("=== END FAIL ===")
+                return 1
+            account_pending = account_new
+        log("OK account_common 基线校验通过 (%s)" % account_status)
+
+    patched = 0
+    already = 0
+    migrated = 0
+    guarded = 0
+    for blob_path in blobs:
+        name = os.path.basename(blob_path)
+        plan = PLANS.get(name)
+        if name == ACCOUNT_PAYLOAD:
+            if account_pending is None:
+                already += 1
+                log("ALREADY account_common.py.bin: " + ",".join(p["name"] for p in ACCOUNT_PATCHES))
+            else:
+                guarded += 1
+                log("%s account_common.py.bin: %s%s" % (
+                    "DRY  " if dry_run else "PATCH",
+                    ",".join(p["name"] for p in ACCOUNT_PATCHES),
+                    (" (" + account_detail + ")") if account_detail else "",
+                ))
+                if not dry_run:
+                    with open(blob_path, "wb") as handle:
+                        handle.write(encrypt(KEY, account_pending.encode("utf-8")))
+                account_done = True
+            continue
+        if name in SIMPLE_PATCHES:
+            with open(blob_path, "rb") as handle:
+                source = decrypt(KEY, handle.read()).decode("utf-8")
+            new_source, simple_changed = patch_simple_source(source, name)
+            if simple_changed:
+                try:
+                    compile(new_source, blob_path, "exec")
+                except SyntaxError as exc:
+                    log("SKIP syntax error after patch: %s (%s)" % (os.path.relpath(blob_path, root), exc))
+                    continue
+                log("%s %s: %s" % ("DRY  " if dry_run else "PATCH",
+                                    os.path.relpath(blob_path, root), ", ".join(simple_changed)))
+                patched += 1
+                if not dry_run:
+                    with open(blob_path, "wb") as handle:
+                        handle.write(encrypt(KEY, new_source.encode("utf-8")))
+            elif SIMPLE_MARK in source:
+                already += 1
+            else:
+                log("SKIP simple patch not matched: %s" % os.path.relpath(blob_path, root))
+            continue
+        if not plan:
+            continue
+        with open(blob_path, "rb") as handle:
+            old_blob = handle.read()
+        try:
+            source = decrypt(KEY, old_blob).decode("utf-8")
+        except Exception as exc:
+            log("SKIP decrypt failed: %s (%s)" % (os.path.relpath(blob_path, root), exc))
+            continue
+        # 不要在这里提前跳过：已打补丁但含旧函数名的需要进 patch_source 做迁移
+        new_source, changed = patch_source(source, plan, config_path)
+        if not changed:
+            if MARK in source:
+                already += 1
+            elif re.search(r"\bauthor_code\s*\(", source):
+                # 新上游：作者码由服务器下发，author_open() 已在公共模块统一关掉。
+                already += 1
+                log("ALREADY %s: server-author-code (author_open disabled)" % os.path.relpath(blob_path, root))
+            continue
+        try:
+            compile(new_source, blob_path, "exec")
+        except SyntaxError as exc:
+            log("SKIP syntax error after patch: %s (%s)" % (os.path.relpath(blob_path, root), exc))
+            continue
+        if "rename-helper" in changed or "upgrade-helper" in changed:
+            migrated += 1
+        else:
+            patched += 1
+        log("%s %s: %s" % (
+            "DRY  " if dry_run else "PATCH",
+            os.path.relpath(blob_path, root),
+            ", ".join(changed),
+        ))
+        if dry_run:
+            continue
+        with open(blob_path, "wb") as handle:
+            handle.write(encrypt(KEY, new_source.encode("utf-8")))
+    done = patched + already + migrated + guarded
+    expected = len(present)
+    account_handled = account_pending is None or account_done
+    verdict = "OK" if expected and done == expected and account_handled else "FAIL"
+    log("%s patched %d/%d present payload(s) (new=%d migrated=%d already=%d guarded=%d)%s" % (
+        verdict, done, expected, patched, migrated, already, guarded,
+        " [dry-run]" if dry_run else ""))
+    log("=== END %s ===" % verdict)
+    return 0 if verdict == "OK" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

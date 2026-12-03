@@ -1,0 +1,63 @@
+[2026-11-30 18:10:02] === START dry_run=True sub_dir=D:\Program Files\daidai-panel-windows-amd64\Dumb-Panel\scripts\addasx233_JDOOOK ===
+[2026-11-30 18:10:02] DRY   cache sync qqg/jd_6e5d04f223c3e: (空) -> sjt3icYEUj6rBnVzFs64VJhZFw7tNk2LnPjL9wBZk4s
+[2026-11-30 18:10:02] DRY   cache sync qqg/ningnzhang: (空) -> yRr5U4C9hkb8VACC3yMNUg
+[2026-11-30 18:10:02] DRY   cache sync qqg/jd_tZZZCqCMhfgJ: (空) -> BnfH4XoO1tB39p4IzYLrLw
+[2026-11-30 18:10:02] DRY   cache sync qqg/jd_79de7a6bd505f: (空) -> R7KyGnuLztDCX34QlKRSFZBt1OTxHImwlA5UEGryATU
+[2026-11-30 18:10:02] DRY   cache sync qqg/jd_7654f7396f6c4: (空) -> LbD2x6dWBZtKai2qdn-SkcrA1n2Ud_0PJviU0iw0KtM
+[2026-11-30 18:10:02] DRY   cache sync qqg/jd_TzfGFNlIlNqr: (空) -> DkTSIU79PYsCIycf8G6bNw
+[2026-11-30 18:10:02] DRY   cache sync plant/jd_6e5d04f223c3e: (空) -> k4nwhm7pyobk2n6pflldxb6bx4ruzl4z7bmeqhi
+[2026-11-30 18:10:02] DRY   cache sync plant/ningnzhang: (空) -> u5nuhf55hystj4soguhvwqhqda
+[2026-11-30 18:10:02] DRY   cache sync plant/jd_tZZZCqCMhfgJ: (空) -> wox34sdyqhcbtw5xbsh5zenpaze7mumsj4ml6ai
+[2026-11-30 18:10:02] DRY   cache sync plant/jd_79de7a6bd505f: (空) -> hotg7h4jwwvltj65k4pa4hss774nt7mch23ocmy
+[2026-11-30 18:10:02] DRY   cache sync plant/jd_TzfGFNlIlNqr: (空) -> bthj7lxcb4irgvxh2txj3oxx64p4lftvojrismq
+[2026-11-30 18:10:02] NOTE absent payload(s) in this subscription: jd_jdg.py.bin
+[2026-11-30 18:10:09] OK account_common 基线校验通过 (already)
+[2026-11-30 18:10:09] ALREADY account_common.py.bin: ready-accounts-env-first,wecom-robot-notify
+[2026-11-30 18:10:09] DRY   _payload\jd_byzl.py.bin: upgrade-helper
+[2026-11-30 18:10:11] DRY   _payload\jd_qqg.py.bin: upgrade-helper
+[2026-11-30 18:10:14] DRY   _payload\jd_ttgjd.py.bin: upgrade-helper
+[2026-11-30 18:10:16] DRY   _payload\jd_xpjb.py.bin: upgrade-helper
+[2026-11-30 18:10:17] DRY   _payload\jd_zddd.py.bin: upgrade-helper
+[2026-11-30 18:10:18] DRY   _payload\task_farm.py.bin: upgrade-helper
+[2026-11-30 18:10:20] DRY   _payload\task_fish.py.bin: upgrade-helper
+[2026-11-30 18:10:20] OK patched 8/8 present payload(s) (new=0 migrated=7 already=1 guarded=0) [dry-run]
+[2026-11-30 18:10:20] === END OK ===
+[2026-12-02 11:51:10] === START dry_run=True sub_dir=D:\Git\JDOOOK ===
+[2026-12-02 11:51:10] OK cache sync: 邀请码无变化
+[2026-12-02 11:51:10] NOTE absent payload(s) in this subscription: jd_xpjb.py.bin
+[2026-12-02 11:51:16] OK account_common 基线校验通过 (patched)
+[2026-12-02 11:51:16] DRY   account_common.py.bin: ready-accounts-env-first,wecom-robot-notify,conc-stagger,conc-stagger-all-accounts,conc-entry-fanout,conc-entry-fanout-cookie-split (从 基线 补齐到最终补丁态)
+[2026-12-02 11:51:17] DRY   _payload\jd_byzl.py.bin: clear-const, fishx1, helper
+[2026-12-02 11:51:17] DRY   _payload\jd_jdtjnc.py.bin: clear-const, farmx1, helper
+[2026-12-02 11:51:19] DRY   _payload\jd_qqg.py.bin: clear-const, qqgx1, helper
+[2026-12-02 11:51:21] DRY   _payload\jd_ttgjd.py.bin: clear-const, ttgjdx1, helper
+[2026-12-02 11:51:22] DRY   _payload\jd_zddd.py.bin: clear-const, plantx1, helper
+[2026-12-02 11:51:23] DRY   _payload\outdate\jd_jdg.py.bin: clear-const, jdgx1, helper
+[2026-12-02 11:51:24] DRY   _payload\task_farm.py.bin: clear-const, farmx1, helper
+[2026-12-02 11:51:26] DRY   _payload\task_fish.py.bin: clear-const, fishx1, helper
+[2026-12-02 11:51:26] OK patched 9/9 present payload(s) (new=8 migrated=0 already=0 guarded=1) [dry-run]
+[2026-12-02 11:51:26] === END OK ===
+[2026-12-02 17:52:10] === START dry_run=True sub_dir=D:\Git\JDOOOK ===
+[2026-12-02 17:52:10] OK cache sync: 邀请码无变化
+[2026-12-02 17:52:10] NOTE absent payload(s) in this subscription: jd_xpjb.py.bin
+[2026-12-02 17:52:16] OK account_common 基线校验通过 (patched)
+[2026-12-02 17:52:16] DRY   account_common.py.bin: ready-accounts-env-first,wecom-robot-notify,conc-stagger,conc-stagger-all-accounts,conc-entry-fanout,conc-entry-fanout-cookie-split (从 基线 补齐到最终补丁态)
+[2026-12-02 17:52:23] DRY   _payload\outdate\jd_jdg.py.bin: clear-const, jdgx1, helper
+[2026-12-02 17:52:26] FAIL patched 2/9 present payload(s) (new=1 migrated=0 already=0 guarded=1) [dry-run]
+[2026-12-02 17:52:26] === END FAIL ===
+[2026-12-02 17:55:28] === START dry_run=True sub_dir=D:\Git\JDOOOK ===
+[2026-12-02 17:55:28] OK cache sync: 邀请码无变化
+[2026-12-02 17:55:28] NOTE absent payload(s) in this subscription: jd_xpjb.py.bin
+[2026-12-02 17:55:34] OK account_common 基线校验通过 (patched)
+[2026-12-02 17:55:34] DRY   account_common.py.bin: ready-accounts-env-first,wecom-robot-notify,conc-stagger,conc-stagger-all-accounts,conc-entry-fanout,conc-entry-fanout-cookie-split (从 基线 补齐到最终补丁态)
+[2026-12-02 17:55:36] DRY   _payload\author_tasks.py.bin: no-author-assist
+[2026-12-02 17:55:37] ALREADY _payload\jd_byzl.py.bin: server-author-code (author_open disabled)
+[2026-12-02 17:55:37] ALREADY _payload\jd_jdtjnc.py.bin: server-author-code (author_open disabled)
+[2026-12-02 17:55:38] ALREADY _payload\jd_qqg.py.bin: server-author-code (author_open disabled)
+[2026-12-02 17:55:40] ALREADY _payload\jd_ttgjd.py.bin: server-author-code (author_open disabled)
+[2026-12-02 17:55:41] ALREADY _payload\jd_zddd.py.bin: server-author-code (author_open disabled)
+[2026-12-02 17:55:43] DRY   _payload\outdate\jd_jdg.py.bin: clear-const, jdgx1, helper
+[2026-12-02 17:55:43] ALREADY _payload\task_farm.py.bin: server-author-code (author_open disabled)
+[2026-12-02 17:55:46] ALREADY _payload\task_fish.py.bin: server-author-code (author_open disabled)
+[2026-12-02 17:55:46] OK patched 10/10 present payload(s) (new=2 migrated=0 already=7 guarded=1) [dry-run]
+[2026-12-02 17:55:46] === END OK ===
