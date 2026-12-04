@@ -8,7 +8,7 @@ new Env('京豆收益通知');
 """JDOOOK 收益统计通知：按账号列出近三天每天的京豆收益，走面板企业微信渠道。
 
 默认读取 JDOOOK 的 cache/earnings/*.json，不列具体模块、不显示合计，
-消息按账号和日期排成短表格，适合微信/企业微信通知。
+每个账号单独一组，日期和数值写在一起，适合微信/企业微信通知。
 
 用法：
     python earnings_notify.py                    # 发送通知
@@ -30,7 +30,6 @@ import os
 import re
 import sqlite3
 import sys
-import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -178,35 +177,17 @@ def load_earnings(jdook_dir: str, days: List[str], remarks: Dict[str, str]) -> L
     return rows
 
 
-def _display_width(text: Any) -> int:
-    width = 0
-    for char in str(text or ""):
-        if unicodedata.east_asian_width(char) in ("W", "F"):
-            width += 2
-        else:
-            width += 1
-    return width
-
-
-def _pad_right(text: Any, width: int) -> str:
-    value = str(text or "")
-    return value + " " * max(0, width - _display_width(value))
-
-
 def format_message(rows: List[Dict[str, Any]], days: List[str], daily: bool = True) -> str:
     labels = [short_day(day) for day in days]
     title = f"京豆收益｜{labels[0]}-{labels[-1]}"
-
-    name_width = max([4] + [_display_width(row["name"] or row["pin"]) for row in rows])
-    value_width = max([4] + [len(f"+{value}") for row in rows for value in row["daily"]])
-    header = _pad_right("账号", name_width) + "  " + "  ".join(
-        label.rjust(value_width) for label in labels
-    )
-    lines = [title, "", header, "─" * _display_width(header)]
-    for row in rows:
+    lines = [title, ""]
+    for index, row in enumerate(rows):
         name = row["name"] or row["pin"]
-        values = "  ".join(f"+{value}".rjust(value_width) for value in row["daily"])
-        lines.append(_pad_right(name, name_width) + "  " + values)
+        parts = [f"{label} +{value}" for label, value in zip(labels, row["daily"])]
+        lines.append(f"【{name}】")
+        lines.append(" ｜ ".join(parts))
+        if index < len(rows) - 1:
+            lines.append("")
     return "\n".join(lines)
 
 
