@@ -5,15 +5,14 @@ new Env('京豆收益通知');
 30 18 * * * earnings_notify.py
 版本：20261204
 '''
-"""JDOOOK 收益统计通知：汇总每个账号近三日京豆，走面板企业微信渠道。
+"""JDOOOK 收益统计通知：按账号列出近三天每天的京豆收益，走面板企业微信渠道。
 
-默认读取 JDOOOK 的 cache/earnings/*.json，只按账号汇总京豆总数，
-不列具体模块，日志短，适合微信/企业微信通知。
+默认读取 JDOOOK 的 cache/earnings/*.json，不列具体模块、不显示合计，
+消息按账号和日期排成短表格，适合微信/企业微信通知。
 
 用法：
     python earnings_notify.py                    # 发送通知
     python earnings_notify.py --dry-run          # 只打印通知内容，不发送
-    python earnings_notify.py --daily            # 消息里附带每日明细
     python earnings_notify.py --days 7           # 统计最近 7 天
     python earnings_notify.py --sub-dir <目录>   # 显式指定 JDOOOK 脚本目录
 
@@ -31,6 +30,7 @@ import os
 import re
 import sqlite3
 import sys
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -178,17 +178,35 @@ def load_earnings(jdook_dir: str, days: List[str], remarks: Dict[str, str]) -> L
     return rows
 
 
-def format_message(rows: List[Dict[str, Any]], days: List[str], daily: bool) -> str:
-    title = f"京豆收益（{short_day(days[0])}-{short_day(days[-1])}）"
-    lines = [title]
+def _display_width(text: Any) -> int:
+    width = 0
+    for char in str(text or ""):
+        if unicodedata.east_asian_width(char) in ("W", "F"):
+            width += 2
+        else:
+            width += 1
+    return width
+
+
+def _pad_right(text: Any, width: int) -> str:
+    value = str(text or "")
+    return value + " " * max(0, width - _display_width(value))
+
+
+def format_message(rows: List[Dict[str, Any]], days: List[str], daily: bool = True) -> str:
+    labels = [short_day(day) for day in days]
+    title = f"京豆收益｜{labels[0]}-{labels[-1]}"
+
+    name_width = max([4] + [_display_width(row["name"] or row["pin"]) for row in rows])
+    value_width = max([4] + [len(f"+{value}") for row in rows for value in row["daily"]])
+    header = _pad_right("账号", name_width) + "  " + "  ".join(
+        label.rjust(value_width) for label in labels
+    )
+    lines = [title, "", header, "─" * _display_width(header)]
     for row in rows:
         name = row["name"] or row["pin"]
-        line = f"{name} +{row['total']}"
-        if daily:
-            parts = [f"{short_day(day)} {value}" for day, value in zip(days, row["daily"])]
-            line += "（" + " · ".join(parts) + "）"
-        lines.append(line)
-    lines.append(f"合计 +{sum(row['total'] for row in rows)}")
+        values = "  ".join(f"+{value}".rjust(value_width) for value in row["daily"])
+        lines.append(_pad_right(name, name_width) + "  " + values)
     return "\n".join(lines)
 
 
@@ -331,7 +349,7 @@ def main() -> int:
     parser.add_argument("--sub-dir", default="", help="JDOOOK 脚本目录（默认自动寻找）")
     parser.add_argument("--db", default="", help="面板数据库 daidai.db（默认自动寻找）")
     parser.add_argument("--days", type=int, default=3, help="统计最近 N 天，默认 3")
-    parser.add_argument("--daily", action="store_true", help="消息里附带每日明细")
+    parser.add_argument("--daily", action="store_true", help="兼容旧参数；默认已显示每日明细")
     parser.add_argument("--channel", default=os.environ.get("NOTIFY_CHANNEL_NAME", ""), help="通知渠道名称")
     parser.add_argument("--dry-run", action="store_true", help="只打印通知内容，不发送")
     args = parser.parse_args()
