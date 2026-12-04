@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+'''
+new Env('京豆收益通知');
+30 18 * * * earnings_notify.py
+版本：20261204
+'''
 """JDOOOK 收益统计通知：汇总每个账号近三日京豆，走面板企业微信渠道。
 
 默认读取 JDOOOK 的 cache/earnings/*.json，只按账号汇总京豆总数，
