@@ -641,6 +641,21 @@ def main():
     shutil.rmtree(tmp5, ignore_errors=True)
     tmp_root[0] = tmp
 
+    # --- 17. Windows 检出 CRLF 基线时仍能正常打补丁 ---
+    tmp6, scripts6, sub6 = build_sandbox()
+    tmp_root[0] = tmp6
+    baseline6 = os.path.join(scripts6, "baseline", "account_common.py")
+    with open(baseline6, "rb") as fh:
+        raw6 = fh.read()
+    with open(baseline6, "wb") as fh:
+        fh.write(raw6.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
+    r9 = run_patch(scripts6, sub6)
+    check("17a CRLF 基线时 patch 成功", r9.returncode == 0, r9.stderr.strip()[:120])
+    check("17b CRLF 基线仍能注入并发修复",
+          "__daidai_ready_accounts_env_first" in decrypt_blob(sub6, "account_common"))
+    shutil.rmtree(tmp6, ignore_errors=True)
+    tmp_root[0] = tmp
+
     print("=" * 60)
     print("结果: PASS=%d FAIL=%d" % (PASS, FAIL))
     if KEEP:

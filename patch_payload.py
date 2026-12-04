@@ -26,6 +26,12 @@ import os
 import re
 import sys
 
+
+def normalize_newlines(text):
+    """Git 在 Windows 可能把基线检出成 CRLF；补丁块是 LF，统一后再精确匹配。"""
+    return str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+
+
 # 面板按 UTF-8 读取 hook 输出；中文 Windows 下 Python 默认按 CP936 写 stdout，
 # 直接 print 会在面板里变成黑菱形。这里固定成 UTF-8，日志文件本来也是 UTF-8。
 if hasattr(sys.stdout, "reconfigure"):
@@ -828,7 +834,7 @@ def main():
     baseline_text = None
     if os.path.isfile(baseline_path):
         with open(baseline_path, "r", encoding="utf-8", newline="") as handle:
-            baseline_text = handle.read()
+            baseline_text = normalize_newlines(handle.read())
     else:
         log("ERROR 基线文件不存在: " + baseline_path)
 
@@ -841,7 +847,7 @@ def main():
         with open(account_path, "rb") as handle:
             account_blob = handle.read()
         try:
-            account_source = decrypt(KEY, account_blob).decode("utf-8")
+            account_source = normalize_newlines(decrypt(KEY, account_blob).decode("utf-8"))
         except Exception as exc:
             log("ERROR account_common.py 解密失败: %s" % exc)
             log("=== END FAIL ===")
@@ -888,7 +894,7 @@ def main():
             continue
         if name in SIMPLE_PATCHES:
             with open(blob_path, "rb") as handle:
-                source = decrypt(KEY, handle.read()).decode("utf-8")
+                source = normalize_newlines(decrypt(KEY, handle.read()).decode("utf-8"))
             new_source, simple_changed = patch_simple_source(source, name)
             if simple_changed:
                 try:
@@ -912,7 +918,7 @@ def main():
         with open(blob_path, "rb") as handle:
             old_blob = handle.read()
         try:
-            source = decrypt(KEY, old_blob).decode("utf-8")
+            source = normalize_newlines(decrypt(KEY, old_blob).decode("utf-8"))
         except Exception as exc:
             log("SKIP decrypt failed: %s (%s)" % (os.path.relpath(blob_path, root), exc))
             continue
