@@ -388,6 +388,13 @@ def main():
     check("2y3 author_tasks 作者助力已关闭",
           "__daidai_no_author_assist" in author_src
           and "return False  # __daidai_no_author_assist" in author_src)
+    ensure_begin = author_src.find("def ensure_repo(")
+    ensure_end = author_src.find("def start_in_thread(", ensure_begin)
+    ensure_body = author_src[ensure_begin:ensure_end]
+    check("2y4 自动拉库改为仅提示",
+          "__daidai_no_auto_repo_pull" in ensure_body
+          and "请手动更新订阅；本次不自动拉库" in ensure_body
+          and "_run_panel_pull(script)" not in ensure_body.split("__daidai_no_auto_repo_pull")[0])
     fan_cookies = ["pt_key=k1;pt_pin=p1;", "pt_key=k2;pt_pin=p2;", "pt_key=k3;pt_pin=p3;"]
     fan = entry_fanout_result(account_src, {}, fan_cookies)
     check("2z fanout 默认启动全部账号",

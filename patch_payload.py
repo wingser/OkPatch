@@ -576,26 +576,45 @@ PLANS = {
 
 # 新上游把作者码改成服务器下发，脚本里不再有硬编码常量可清。
 # 统一关掉 author_open()，所有走 author_code() 的脚本就都不会助力作者。
-SIMPLE_MARK = "__daidai_no_author_assist"
 SIMPLE_PATCHES = {
     "author_tasks.py.bin": [
-        ("def author_open(activity: str, default_open: bool) -> bool:\n",
-         "def author_open(activity: str, default_open: bool) -> bool:\n"
-         "    return False  # __daidai_no_author_assist\n"),
+        {
+            "name": "no-author-assist",
+            "mark": "__daidai_no_author_assist",
+            "old": "def author_open(activity: str, default_open: bool) -> bool:\n",
+            "new": "def author_open(activity: str, default_open: bool) -> bool:\n"
+                   "    return False  # __daidai_no_author_assist\n",
+        },
+        {
+            "name": "no-auto-repo-pull",
+            "mark": "__daidai_no_auto_repo_pull",
+            "old": "    if remote_rank is None or local_rank >= remote_rank:\n"
+                   "        return\n"
+                   "    script = _script_file()\n",
+            "new": "    if remote_rank is None or local_rank >= remote_rank:\n"
+                   "        return\n"
+                   "    print(f\"仓库版本 {local} 低于 {remote}，请手动更新订阅；本次不自动拉库\", flush=True)\n"
+                   "    return  # __daidai_no_auto_repo_pull\n"
+                   "    script = _script_file()\n",
+        },
     ],
 }
+
+
+def simple_marks(src, name):
+    return [rule["mark"] for rule in SIMPLE_PATCHES.get(name, []) if rule["mark"] in src]
 
 
 def patch_simple_source(src, name):
     """对没有作者码常量的公共模块做定点补丁。"""
     changes = []
-    for old, new in SIMPLE_PATCHES.get(name, []):
-        if SIMPLE_MARK in src:
-            break
-        if src.count(old) != 1:
+    for rule in SIMPLE_PATCHES.get(name, []):
+        if rule["mark"] in src:
             continue
-        src = src.replace(old, new, 1)
-        changes.append("no-author-assist")
+        if src.count(rule["old"]) != 1:
+            continue
+        src = src.replace(rule["old"], rule["new"], 1)
+        changes.append(rule["name"])
     return src, changes
 
 HELPER = '''\n# ==== {mark} begin: 从 JSON 取自己的助力码，绝不回落作者码 ====
@@ -883,7 +902,7 @@ def main():
                 if not dry_run:
                     with open(blob_path, "wb") as handle:
                         handle.write(encrypt(KEY, new_source.encode("utf-8")))
-            elif SIMPLE_MARK in source:
+            elif simple_marks(source, name):
                 already += 1
             else:
                 log("SKIP simple patch not matched: %s" % os.path.relpath(blob_path, root))
