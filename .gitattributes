@@ -1,0 +1,3 @@
+baseline/account_common.py text eol=lf
+*.py text eol=lf
+*.json text eol=lf
