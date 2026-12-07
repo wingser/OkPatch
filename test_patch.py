@@ -286,6 +286,20 @@ def decrypt_blob(sub, name):
         return decrypt(KEY, handle.read()).decode("utf-8")
 
 
+def write_blob(sub, name, src):
+    """把明文源码加密写回订阅 payload，模拟上游发布新版本。"""
+    sys.path.insert(0, sub)
+    for mod in ("_aes", "_key"):
+        sys.modules.pop(mod, None)
+    from _aes import encrypt
+    from _key import KEY
+    path = os.path.join(sub, "_payload", name + ".py.bin")
+    if not os.path.isfile(path):
+        path = os.path.join(sub, "_payload", "outdate", name + ".py.bin")
+    with open(path, "wb") as handle:
+        handle.write(encrypt(KEY, src.encode("utf-8")))
+
+
 def extract_helper(src):
     a = src.find("# ==== __my_invite_helper begin")
     b = src.find("# ==== __my_invite_helper end ====")
@@ -572,17 +586,21 @@ def main():
     check("12e 手动加的码未被删除", cfg_after["farm"].get(manual_key) == manual_code)
     check("12f 日志记录 cache sync", "cache sync" in r4.stdout)
 
-    # --- 13. account_common 上游变化 -> 拒绝补丁并报错 ---
+    # --- 13. 上游改动触及补丁块 -> 拒绝补丁并报错 ---
     tmp2, scripts2, sub2 = build_sandbox()
     tmp_root[0] = tmp2
-    with open(os.path.join(scripts2, "baseline", "account_common.py"), "a", encoding="utf-8") as fh:
-        fh.write("\n# upstream changed\n")
+    # 改动 wecom 补丁依赖的 old 行，让补丁块不再唯一命中
+    acct13 = decrypt_blob(sub2, "account_common")
+    acct13 = acct13.replace('NOTIFY_CHANNEL_TYPES = {"pushplus", "bark"}',
+                            'NOTIFY_CHANNEL_TYPES = {"pushplus", "bark", "telegram"}', 1)
+    write_blob(sub2, "account_common", acct13)
     r5 = run_patch(scripts2, sub2)
-    check("13a 上游变化后退出码非 0", r5.returncode != 0, "实际 %d" % r5.returncode)
-    check("13b 上游变化后明确报错并跳过全部 patch",
+    check("13a 补丁块被改动后退出码非 0", r5.returncode != 0, "实际 %d" % r5.returncode)
+    check("13b 补丁块被改动后明确报错并跳过全部 patch",
           "account_common.py.bin 跳过全部 patch" in r5.stdout
-          and "changed" in r5.stdout, r5.stdout[-300:])
-    check("13c 上游变化后未写回 account_common",
+          and "changed" in r5.stdout
+          and "补丁块" in r5.stdout, r5.stdout[-300:])
+    check("13c 补丁块被改动后未写回 account_common",
           "__daidai_ready_accounts_env_first" not in decrypt_blob(sub2, "account_common"))
     shutil.rmtree(tmp2, ignore_errors=True)
 
@@ -654,6 +672,31 @@ def main():
     check("17b CRLF 基线仍能注入并发修复",
           "__daidai_ready_accounts_env_first" in decrypt_blob(sub6, "account_common"))
     shutil.rmtree(tmp6, ignore_errors=True)
+    tmp_root[0] = tmp
+
+    # --- 18. 上游无关改动 -> 仅提示并继续打补丁，保留上游改动 ---
+    tmp7, scripts7, sub7 = build_sandbox()
+    tmp_root[0] = tmp7
+    acct18 = decrypt_blob(sub7, "account_common")
+    acct18 = acct18.replace(r"appBuild/(\d{5,8})", r"appBuild/(\d{4,8})")
+    write_blob(sub7, "account_common", acct18)
+    r10 = run_patch(scripts7, sub7)
+    out18 = decrypt_blob(sub7, "account_common")
+    check("18a 无关改动时退出码 0", r10.returncode == 0, r10.stderr.strip()[:120])
+    check("18b 保留上游无关改动", r"appBuild/(\d{4,8})" in out18
+          and r"appBuild/(\d{5,8})" not in out18)
+    check("18c 仍打上全部补丁",
+          "__daidai_ready_accounts_env_first" in out18
+          and "__daidai_wecom_robot_notify" in out18
+          and "__daidai_conc_entry_fanout_cookie_split" in out18)
+    check("18d 日志仅提示不影响补丁",
+          "NOTE account_common 上游有变动，但不影响补丁块" in r10.stdout,
+          r10.stdout[-300:])
+    # 幂等：再跑一次应识别为 already-upstream
+    r11 = run_patch(scripts7, sub7)
+    check("18e 再次运行幂等（already-upstream）", r11.returncode == 0
+          and "already-upstream" in r11.stdout, r11.stdout[-200:])
+    shutil.rmtree(tmp7, ignore_errors=True)
     tmp_root[0] = tmp
 
     print("=" * 60)

@@ -768,13 +768,43 @@ def _account_stages(baseline_text):
     return stages
 
 
+def _apply_account_blocks(src):
+    """在任意源码上按定义顺序叠加 account_common 补丁块。
+
+    与 _account_stages 不同，这里不要求整篇源码等于某个阶段快照，而是逐块检查
+    old 是否仍唯一命中。返回 (current, applied, failed)：
+      - applied：本次真正打上的补丁名
+      - failed：(补丁名, old 片段, 命中次数) 列表；非空表示上游改动触及补丁块
+    每个补丁组用 mark 判断整组是否已打过，避免重复注入（有些块的 old 是 new 的子串）。
+    """
+    current = src
+    applied = []
+    failed = []
+    for patch in ACCOUNT_PATCHES:
+        if patch["mark"] in current:
+            continue
+        group_failed = False
+        for old, new in patch["blocks"]:
+            count = current.count(old)
+            if count != 1:
+                failed.append((patch["name"], old, count))
+                group_failed = True
+                break
+            current = current.replace(old, new, 1)
+        if group_failed:
+            break
+        applied.append(patch["name"])
+    return current, applied, failed
+
+
 def patch_account_source(src, baseline_text):
     """基于基线给 account_common.py 打补丁。
 
     返回 (new_source, status, detail)：
-      patched  - 命中基线或某个中间阶段，已补齐到最终补丁态
-      already  - 已是最终态，跳过
-      changed  - 与基线不一致，拒绝补丁（由调用方报错）
+      patched / already  - 整篇命中基线或某个中间阶段（原有精确路径）
+      patched-upstream   - 上游有无关改动，但补丁块仍唯一命中，已在当前源码上补齐
+      already-upstream   - 上游有无关改动，且补丁已全部就位，无需写回
+      changed            - 上游改动触及补丁块，拒绝补丁（由调用方报错）
       no-baseline / missing-block - 基线本身不可用，拒绝补丁
     """
     if baseline_text is None:
@@ -788,9 +818,18 @@ def patch_account_source(src, baseline_text):
         if index == len(stages) - 1:
             return src, "already", ""
         applied = ",".join(item["name"] for item in ACCOUNT_PATCHES[:index]) or "基线"
-        return stages[-1], "patched", "从 %s 补齐到最终补丁态" % applied
-    return src, "changed", "account_common.py 与基线不一致，上游已改动"
+        return stages[-1], "patched", "从 %s 补齐到最终态" % applied
 
+    # 整篇对不上：上游改动过 account_common.py。不立刻失败，逐块验证旧代码
+    # 是否仍唯一存在——只有补丁块本身被动到才拒绝，否则保留上游改动继续打补丁。
+    current, applied, failed = _apply_account_blocks(src)
+    if failed:
+        name, old, count = failed[0]
+        snippet = " ".join(old.strip().splitlines())[:80]
+        return src, "changed", "上游改动触及补丁块 %s（命中 %d 次）：%s" % (name, count, snippet)
+    if not applied:
+        return src, "already-upstream", "上游有变动，补丁已全部就位"
+    return current, "patched-upstream", "上游有变动但补丁块未受影响，已补齐 %s" % ",".join(applied)
 
 def main():
     global _LOG_PATH
@@ -853,13 +892,13 @@ def main():
             log("=== END FAIL ===")
             return 1
         account_new, account_status, account_detail = patch_account_source(account_source, baseline_text)
-        if account_status not in ("patched", "already"):
+        if account_status not in ("patched", "already", "patched-upstream", "already-upstream"):
             log("ERROR account_common.py.bin 跳过全部 patch: %s (%s)。"
                 "补丁可能失效，请检查基线 %s 与上游 account_common.py，确认后重新生成基线。"
                 % (account_status, account_detail, ACCOUNT_BASELINE))
             log("=== END FAIL ===")
             return 1
-        if account_status == "patched":
+        if account_status in ("patched", "patched-upstream"):
             try:
                 compile(account_new, account_path, "exec")
             except SyntaxError as exc:
@@ -867,6 +906,8 @@ def main():
                 log("=== END FAIL ===")
                 return 1
             account_pending = account_new
+        if account_status.endswith("-upstream"):
+            log("NOTE account_common 上游有变动，但不影响补丁块：%s" % account_detail)
         log("OK account_common 基线校验通过 (%s)" % account_status)
 
     patched = 0
