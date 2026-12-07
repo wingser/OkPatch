@@ -81,7 +81,7 @@ CONDITIONAL_FIELDS = (
 )
 
 # build / clientVersion 在 UA 里都有，账号缓存缺这两项时就地解析，不让整条账号被判不完整。
-_BUILD_IN_UA = re.compile(r"appBuild/(\d{5,8})")
+_BUILD_IN_UA = re.compile(r"appBuild/(\d{4,8})")
 _CLIENT_IN_UA = re.compile(r"jdapp;[^;]*;([^;]+);")
 
 _current: ContextVar[Optional["DeviceProfile"]] = ContextVar("jd_device_profile", default=None)
@@ -1141,7 +1141,7 @@ def _absorb_request(bucket: Dict[str, List[str]], user_agent: str, form: Dict[st
         version = re.match(r"jdapp;[^;]*;([^;]+);", user_agent)
         if version and version.group(1):
             bucket["client_version"].append(version.group(1))
-        app_build = re.search(r"appBuild/(\d{5,8})", user_agent)
+        app_build = re.search(r"appBuild/(\d{4,8})", user_agent)
         if app_build:
             bucket["build"].append(app_build.group(1))
     elif user_agent:
@@ -1162,7 +1162,7 @@ def _absorb_request(bucket: Dict[str, List[str]], user_agent: str, form: Dict[st
     _keep_plain(bucket, form.get("d_brand", ""), "d_brand", r"[A-Za-z0-9 ._-]{2,20}", "d_brand")
     _keep_plain(bucket, form.get("d_model") or form.get("dModel") or "", "d_model", r"[A-Za-z0-9 .,_-]{2,24}", "d_model")
     _keep_plain(bucket, form.get("osVersion", ""), "os_version", r"\d+(?:\.\d+){0,2}", "osVersion")
-    _keep_plain(bucket, form.get("build", ""), "build", r"\d{5,8}", "build")
+    _keep_plain(bucket, form.get("build", ""), "build", r"\d{4,8}", "build")
     _keep_plain(bucket, form.get("screen", ""), "screen", r"\d{2,5}[*x]\d{2,5}")
     _keep_plain(bucket, form.get("clientVersion", ""), "client_version", r"\d+(?:\.\d+){1,3}", "clientVersion")
     _keep_plain(bucket, form.get("partner", ""), "partner", r"[A-Za-z0-9._-]{1,32}")
