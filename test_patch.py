@@ -43,7 +43,7 @@ AUTHOR_CODES = {
     "Y9UY7X4B": "fish",
     "k4nwhm7pyobk3lcwbxrdumc7pbo3ri4d2kndxty": "plant",
     "a5d6ba7fe72e4140b61764b8823721a7": "xpjb",
-    "U6CCS6_Xt7kyH70MP38d1N71xK13FESr-NYSjrh1zMk": "ttgjd/jdg",
+    "U6CCS6_Xt7kyH70MP38d1N71xK13FESr-NYSjrh1zMk": "ttgjd",
 }
 
 # 日志里确认的 CK 顺序
@@ -60,7 +60,7 @@ SECOND = CK_PINS[-2]
 
 PLANS = {
     "task_farm": "farm", "task_fish": "fish", "jd_byzl": "fish",
-    "jd_zddd": "plant", "jd_jdtjnc": "farm", "jd_jdg": "jdg", "jd_ttgjd": "ttgjd",
+    "jd_zddd": "plant", "jd_jdtjnc": "farm", "jd_ttgjd": "ttgjd",
     "jd_qqg": "qqg",
 }
 
@@ -346,8 +346,8 @@ def main():
     check("2b patch 命中全部 payload（含 account_common）",
           handled_count(r.stdout) == expected,
           "实际 %d / 期望 %d" % (handled_count(r.stdout), expected))
-    check("2c 作者码来源已处理（常量已清或服务器下发已关闭）",
-          r.stdout.count("clear-const") >= 1 and r.stdout.count("server-author-code") >= 1)
+    check("2c 作者码来源已处理（服务器下发已关闭）",
+          r.stdout.count("server-author-code") >= 1)
     ok_line = "OK patched %d/%d present payload(s)" % (expected, expected)
     check("2d stdout 有 OK 结论",
           ok_line in r.stdout and "=== END OK ===" in r.stdout,
@@ -463,8 +463,10 @@ def main():
     check("6 assist_labels 未被误替换（否则 NameError）", not bad)
 
     # --- 7. helper 运行时逻辑 ---
-    # 新上游只有 outdate/jd_jdg 仍带硬编码作者码，helper 注入在这份脚本上验证。
-    helper = extract_helper(decrypted["jd_jdg"])
+    # 直接用通用 helper 模板验证取码规则，不依赖任何具体脚本（outdate 已不再打补丁）。
+    sys.path.insert(0, HERE)
+    import patch_payload as pp_helper
+    helper = pp_helper.HELPER.format(mark=pp_helper.MARK, config_path=cfg_path).strip("\n")
     ns = make_helper_ns(helper, CK_PINS)
     f = ns["my_invite_code"]
 
@@ -486,10 +488,10 @@ def main():
     got = code_of("farm", SECOND)
     check("7c farm: 倒数第二自己运行 -> 最后账号码", got == expect)
 
-    # JDG: 最后账号无码 -> 从后往前找最近的
-    got_jdg = code_of("jdg", LAST)
-    jdg_has = any(got_jdg == v for k, v in cfg["jdg"].items() if k != LAST)
-    check("7d jdg: 最后无码 -> 往前找有码的", bool(got_jdg) and jdg_has, got_jdg)
+    # 最后账号无码的活动（jdg 桶仅用于验证 helper 规则，脚本已废弃不再打补丁）
+    got_back = code_of("jdg", LAST)
+    back_has = any(got_back == v for k, v in cfg["jdg"].items() if k != LAST)
+    check("7d 最后账号无码时往前找有码的（模板规则）", bool(got_back) and back_has, got_back)
 
     # 种豆得豆无码 -> 空
     check("7e plant: 无码 -> 空字符串", code_of("plant", SECOND) == "")
@@ -655,7 +657,7 @@ def main():
     check("16c 默认配置含各活动空桶",
           isinstance(default_cfg, dict)
           and all(isinstance(default_cfg.get(key), dict)
-                  for key in ("farm", "fish", "jdg", "qqg", "xpjb", "ttgjd", "plant", "flu")))
+                  for key in ("farm", "fish", "qqg", "xpjb", "ttgjd", "plant", "flu")))
     shutil.rmtree(tmp5, ignore_errors=True)
     tmp_root[0] = tmp
 

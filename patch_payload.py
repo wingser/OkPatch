@@ -402,7 +402,6 @@ def ready_accounts(raw: Optional[str] = None, *, start_author: bool = True) -> L
 CACHE_TO_ACTIVITY = {
     "farm_invite.json": "farm",
     "fish_invite.json": "fish",
-    "jdg_invite.json": "jdg",
     "qqg_invite.json": "qqg",
     "xpjb_invite.json": "xpjb",
     "ttgjd_invite.json": "ttgjd",
@@ -432,7 +431,7 @@ def default_invite_config():
         "_ck顺序": [],
     }
     activities = set(CACHE_TO_ACTIVITY.values())
-    activities.update({"farm", "fish", "jdg", "qqg", "xpjb", "ttgjd", "plant", "flu"})
+    activities.update({"farm", "fish", "qqg", "xpjb", "ttgjd", "plant", "flu"})
     for activity in sorted(activities):
         cfg.setdefault(activity, {})
     return cfg
@@ -552,14 +551,6 @@ PLANS = {
         "author_value": "a5d6ba7fe72e4140b61764b8823721a7",
         "uses": [
             (r'(add\("作者", )XPJB_SHARE_UUID(\))', r'\g<1>my_invite_code("xpjb", pin)\g<2>'),
-        ],
-    },
-    "jd_jdg.py.bin": {
-        "activity": "jdg",
-        "const": r'(?m)^JDG_INVITER\s*=\s*["\'][^"\']*["\']',
-        "author_value": "U6CCS6_Xt7kyH70MP38d1N71xK13FESr-NYSjrh1zMk",
-        "uses": [
-            (r'(add\("作者", )JDG_INVITER(\))', r'\g<1>my_invite_code("jdg", pin)\g<2>'),
         ],
     },
     "jd_qqg.py.bin": {
