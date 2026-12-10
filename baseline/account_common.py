@@ -2430,7 +2430,7 @@ def note_expired_login(pin: str) -> bool:
 
 
 def query_nickname(cookie: str) -> Optional[str]:
-    """登录有效返回昵称，可以是空字符串。Cookie 失效返回 None。火爆和代理错误继续往外抛。"""
+    """登录有效返回 pt_pin。Cookie 失效返回 None。只看登录页 islogin。火爆和代理错误继续往外抛。"""
     pin = account_name(cookie)
     profile = _profile_for_cookie(cookie)
     if profile is None:
@@ -2438,27 +2438,24 @@ def query_nickname(cookie: str) -> Optional[str]:
     missing = profile.missing()
     if missing:
         raise ValueError(_incomplete_message(pin, profile).replace("，已跳过", ""))
-    url = (
-        "https://me-api.jd.com/user_new/info/GetJDUserInfoUnion"
-        "?orgFlag=JD_PinGou_New&callSource=mainorder&channel=4&isHomewhite=0&sceneval=2&callback="
-    )
-    headers = {
-        "Cookie": cookie,
-        "Accept": "*/*",
-        "Connection": "close",
-        "Referer": "https://home.m.jd.com/myJd/home.action",
-        "Accept-Encoding": "gzip, deflate, br",
-        "Host": "me-api.jd.com",
-        "User-Agent": profile.user_agent,
-        "Accept-Language": "zh-cn",
-    }
-    resp = pool.get(url, headers=headers, timeout=60).json()
-    retcode = str(resp.get("retcode"))
-    _login_retcodes[pin] = retcode
-    if retcode != "0":
-        return None
-    base = ((resp.get("data") or {}).get("userInfo") or {}).get("baseInfo") or {}
-    return str(base.get("nickname") or base.get("curPin") or "")
+    resp = pool.get(
+        "https://plogin.m.jd.com/cgi-bin/ml/islogin",
+        headers={
+            "Cookie": cookie,
+            "Accept": "*/*",
+            "Connection": "close",
+            "Referer": "https://plogin.m.jd.com/",
+            "Host": "plogin.m.jd.com",
+            "User-Agent": profile.user_agent,
+            "Accept-Language": "zh-cn",
+        },
+        timeout=60,
+    ).json()
+    if str(resp.get("islogin")) == "1":
+        _login_retcodes[pin] = "0"
+        return pin
+    _login_retcodes[pin] = LOGIN_EXPIRED_RETCODE
+    return None
 
 
 def check_login(cookie: str, user_num: int, pin_name: str, gap: int = REQUEST_GAP_SECONDS):

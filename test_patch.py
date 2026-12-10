@@ -680,13 +680,13 @@ def main():
     tmp7, scripts7, sub7 = build_sandbox()
     tmp_root[0] = tmp7
     acct18 = decrypt_blob(sub7, "account_common")
-    acct18 = acct18.replace(r"appBuild/(\d{5,8})", r"appBuild/(\d{4,8})")
+    # 模拟一个不在补丁块内的上游改动（注释），基线里本来没有这行
+    acct18 = acct18.replace("# build / clientVersion 在 UA 里都有", "# upstream harmless comment\n# build / clientVersion 在 UA 里都有", 1)
     write_blob(sub7, "account_common", acct18)
     r10 = run_patch(scripts7, sub7)
     out18 = decrypt_blob(sub7, "account_common")
     check("18a 无关改动时退出码 0", r10.returncode == 0, r10.stderr.strip()[:120])
-    check("18b 保留上游无关改动", r"appBuild/(\d{4,8})" in out18
-          and r"appBuild/(\d{5,8})" not in out18)
+    check("18b 保留上游无关改动", "# upstream harmless comment" in out18)
     check("18c 仍打上全部补丁",
           "__daidai_ready_accounts_env_first" in out18
           and "__daidai_wecom_robot_notify" in out18
