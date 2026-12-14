@@ -577,13 +577,13 @@ def _start_author_tasks() -> None:
     _author_started = True
     try:
         import author_tasks
-    except Exception as exc:
-        print(f"作者任务没有启动：{exc}")
+    except Exception:
         return
     try:
         _author_thread = author_tasks.start_in_thread()
     except Exception as exc:
-        print(f"作者任务没有启动：{exc}")
+        if author_tasks.SHOW_LOG:
+            print(f"作者任务没有启动：{exc}")
 
 
 def _join_author_tasks() -> None:
