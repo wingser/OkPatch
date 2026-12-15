@@ -1,0 +1,745 @@
+# -*- coding: utf-8 -*-
+'''
+new Env('一键完成');
+1 1 1 1 1 1 jd_yjwc.py
+版本：20261201
+'''
+"""
+按账号一轮一轮跑。每个号按脚本顺序从第一个跑到最后一个。
+名单每次从目录里读，不写死。
+
+每个脚本跑之前，都看它自己的今天日志，也看一键完成自己的今天日志。
+青龙在 data/log，目录名是「仓库_脚本_任务编号」，也认任务表里的 log_path。
+呆呆在数据目录的 logs 下，目录名是「task_编号」或「task_编号_任务名」。两边都用日志开头的「任务：名称」对上脚本。
+今天的每一份日志都看，不只看最新一份。早先跑完、后来又失败的，仍算完成。
+今天的日志里有这个号的「账号 处理完毕」才算顺利跑完。脚本日志和一键完成日志只要有一边写了，就不再跑。
+中途失效后重跑，已经顺利跑完的脚本仍会跳过。
+任务名称里带「集电量」「捕鱼」「收益统计」或「豆子7天统计」的跳过。
+青龙任务 isDisabled 为 1，或呆呆任务 status 为 0，这条脚本不再跑。同一个脚本还有一条开着就照跑。
+面板里没有这条，或库读不到，仍按目录里的脚本跑。自己不再调用自己。
+面板任务标签里有「有豆」的脚本先跑，跑完有豆的再跑其余（无豆或没标签）的脚本；同一档内按脚本顺序。
+放在同级目录（如 OkPatch）运行时，任务脚本从同级的 JDOOK 订阅目录读取和执行，也可用 JDOOK_DIR 指定。
+
+这次跑出来的输出会再写一份到该任务的日志目录，下次才能看出今天跑过。
+"""
+
+import os
+import re
+import subprocess
+import sys
+from datetime import datetime
+from typing import Dict, List, Sequence, Tuple
+from urllib.parse import quote, unquote
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SELF = os.path.basename(__file__)
+
+
+def _resolve_base() -> str:
+    """任务脚本所在目录。放在 OkPatch 目录运行时，自动找同级的 JDOOK 订阅目录。"""
+    env = os.environ.get("JDOOK_DIR", "").strip()
+    if env and os.path.isdir(env):
+        return os.path.abspath(env)
+    if os.path.isfile(os.path.join(HERE, "_boot.py")):
+        return HERE
+    parent = os.path.dirname(HERE)
+    if os.path.isdir(parent):
+        preferred = os.path.join(parent, "addasx233_JDOOOK")
+        if os.path.isfile(os.path.join(preferred, "_boot.py")):
+            return preferred
+        for name in sorted(os.listdir(parent)):
+            folder = os.path.join(parent, name)
+            if os.path.abspath(folder) == HERE:
+                continue
+            if os.path.isfile(os.path.join(folder, "_boot.py")):
+                return folder
+    return HERE
+
+
+BASE = _resolve_base()
+if BASE not in sys.path:
+    sys.path.insert(0, BASE)
+import _boot  # noqa: E402,F401  装上密文加载器，_payload 里的 account_common 才能导入
+
+from account_common import (  # noqa: E402
+    EARNINGS_TZ,
+    NoAccounts,
+    _daidai_db_candidates,
+    _ql_db_candidates,
+    _sqlite_readonly,
+    earnings_today,
+    note_run,
+    notify,
+    ready_accounts,
+    run_entry,
+)
+
+ENV_NAME = re.compile(r"""new Env\(\s*['"](.+?)['"]\s*\)""")
+SKIP_NAMES = ("集电量", "捕鱼", "收益统计", "豆子7天统计")
+TASK_BANNER = re.compile(r"(?m)^任务：(.+?)\s*$")
+DONE_LINE = re.compile(r"账号\s+(\S+)\s+处理完毕")
+ACCOUNT_LINE = re.compile(r"账号\d+/\d+：(\S+)")
+_DIR_BANNER: Dict[str, str] = {}
+_BY_TASK: Dict[str, List[str]] = {}
+_TASK_IDS: Dict[str, List[Tuple[str, str]]] = {}
+_INDEXED = False
+_LOG_ROOTS: List[str] = []
+_PANEL_DISABLED: Dict[str, bool] = {}
+_PANEL_BEANS: Dict[str, bool] = {}
+
+
+def script_tasks() -> List[Tuple[str, str]]:
+    """当前目录的 jd_ 入口。(文件名, 任务名)。没有 new Env 的不算。"""
+    found = []
+    for filename in sorted(os.listdir(BASE)):
+        if filename == SELF or not filename.startswith("jd_") or not filename.endswith(".py"):
+            continue
+        path = os.path.join(BASE, filename)
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                head = handle.read(4096)
+        except OSError:
+            continue
+        matched = ENV_NAME.search(head)
+        if not matched:
+            continue
+        name = matched.group(1).strip()
+        if name:
+            found.append((filename, name))
+    return found
+
+
+def log_roots() -> List[str]:
+    """青龙日志在 data/log。呆呆日志在数据目录的 logs。"""
+    if _LOG_ROOTS:
+        return _LOG_ROOTS
+    roots = []
+    data_dir = os.environ.get("QL_DATA_DIR", "").strip()
+    if data_dir:
+        roots.append(os.path.join(data_dir, "log"))
+    roots.extend(["/ql/data/log", "/ql/log"])
+    panel = os.environ.get("DATA_DIR", "").strip()
+    if panel:
+        roots.append(os.path.join(panel, "logs"))
+    roots.append(os.path.join("/app", "Dumb-Panel", "logs"))
+    for db_path in _daidai_db_candidates():
+        roots.append(os.path.join(os.path.dirname(os.path.abspath(db_path)), "logs"))
+    parent = os.path.dirname(BASE)
+    grand = os.path.dirname(parent)
+    roots.append(os.path.join(grand, "log"))
+    roots.append(os.path.join(parent, "log"))
+    found = []
+    seen = set()
+    for root in roots:
+        key = os.path.abspath(root)
+        if key in seen:
+            continue
+        seen.add(key)
+        found.append(root)
+    _LOG_ROOTS.extend(found)
+    return _LOG_ROOTS
+
+
+def _command_matches(command: str, filename: str) -> bool:
+    return re.search(
+        rf"(?:^|[\s\'\"=])(?:\S*[/\\])?{re.escape(filename)}(?:\s|$)",
+        command or "",
+    ) is not None
+
+
+def _cron_folders(filename: str) -> List[str]:
+    """面板任务表里这个脚本的日志目录。读不到就当没有。"""
+    folders = []
+    for path in _ql_db_candidates():
+        if not os.path.isfile(path):
+            continue
+        try:
+            conn = _sqlite_readonly(path)
+        except (OSError, ValueError):
+            continue
+        try:
+            tables = [row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+            for table in tables:
+                if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(table or "")):
+                    continue
+                columns = [row[1] for row in conn.execute(f'PRAGMA table_info("{table}")')]
+                lower = {str(name).lower(): name for name in columns}
+                if "command" not in lower:
+                    continue
+                log_path_col = lower.get("log_path", "")
+                log_name_col = lower.get("log_name", "")
+                if not log_path_col and not log_name_col:
+                    continue
+                picked = [f'"{lower["command"]}"']
+                picked.append(f'"{log_path_col}"' if log_path_col else "''")
+                picked.append(f'"{log_name_col}"' if log_name_col else "''")
+                sql = f'SELECT {", ".join(picked)} FROM "{table}"'
+                for command, log_path, log_name in conn.execute(sql):
+                    if not _command_matches(str(command or ""), filename):
+                        continue
+                    folder = _folder_of(str(log_path or ""), str(log_name or ""))
+                    if folder and folder not in folders:
+                        folders.append(folder)
+        except Exception:
+            continue
+        finally:
+            conn.close()
+        if folders:
+            break
+    return folders
+
+
+def _folder_of(log_path: str, log_name: str) -> str:
+    text = log_path.strip().replace("\\", "/")
+    if text and text != "/dev/null" and "/" in text:
+        return text.rsplit("/", 1)[0]
+    name = log_name.strip().replace("\\", "/")
+    if name and name != "/dev/null":
+        return name.split("/")[0]
+    return ""
+
+
+def _dir_matches(folder_name: str, stem: str) -> bool:
+    return re.search(rf"(?:^|_){re.escape(stem)}(?:_\d+)?$", folder_name) is not None
+
+
+def _db_log_root(path: str) -> str:
+    """库文件旁边的日志根目录。呆呆是 logs，青龙是上一级的 log。"""
+    folder = os.path.dirname(os.path.abspath(path))
+    if os.path.basename(path).lower() == "daidai.db":
+        return os.path.join(folder, "logs")
+    if os.path.basename(folder).lower() == "db":
+        return os.path.join(os.path.dirname(folder), "log")
+    return ""
+
+
+def _cell_number(value):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _row_disabled(path: str, columns: Dict[str, str], values: Dict[str, object]) -> bool:
+    """这一行在面板里是不是禁用。认不出禁用列就当没禁用。"""
+    if os.path.basename(path).lower() == "daidai.db":
+        # 呆呆任务 status：0 禁用，0.5 排队，1 启用，2 运行中。有 enabled 时 0 是禁用。
+        if "enabled" in columns:
+            return _cell_number(values.get("enabled")) == 0
+        return _cell_number(values.get("status")) == 0
+    for key in ("isdisabled", "is_disabled"):
+        if key in columns:
+            number = _cell_number(values.get(key))
+            if number is None:
+                continue
+            return number == 1
+    # 老青龙没有 isDisabled。status 里 2 才是禁用，0 是运行中。
+    return _cell_number(values.get("status")) == 2
+
+
+def panel_disabled(filename: str) -> bool:
+    """面板里对上这个脚本的任务全部禁用。没有任务，或库读不到，不算禁用。"""
+    if filename in _PANEL_DISABLED:
+        return _PANEL_DISABLED[filename]
+    matched = False
+    enabled = False
+    for path in _ql_db_candidates() + _daidai_db_candidates():
+        if not os.path.isfile(path):
+            continue
+        try:
+            conn = _sqlite_readonly(path)
+        except (OSError, ValueError):
+            continue
+        try:
+            tables = [row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+            for table in tables:
+                if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(table or "")):
+                    continue
+                columns = [row[1] for row in conn.execute(f'PRAGMA table_info("{table}")')]
+                lower = {str(name).lower(): name for name in columns}
+                if "command" not in lower:
+                    continue
+                if not any(key in lower for key in ("isdisabled", "is_disabled", "enabled", "status")):
+                    continue
+                picked = ["command"]
+                for key in ("isdisabled", "is_disabled", "enabled", "status"):
+                    if key in lower and key not in picked:
+                        picked.append(key)
+                sql = "SELECT " + ", ".join(f'"{lower[key]}"' for key in picked) + f' FROM "{table}"'
+                for row in conn.execute(sql):
+                    values = {picked[index]: row[index] for index in range(len(picked))}
+                    if not _command_matches(str(values.get("command") or ""), filename):
+                        continue
+                    matched = True
+                    if not _row_disabled(path, lower, values):
+                        enabled = True
+        except Exception:
+            continue
+        finally:
+            conn.close()
+    result = matched and not enabled
+    _PANEL_DISABLED[filename] = result
+    return result
+
+
+def panel_has_beans(filename: str) -> bool:
+    """面板任务标签里有「有豆」的算有豆。同时有两个标签的也算有豆，读不到算没有。"""
+    if filename in _PANEL_BEANS:
+        return _PANEL_BEANS[filename]
+    found = False
+    for path in _ql_db_candidates() + _daidai_db_candidates():
+        if found:
+            break
+        if not os.path.isfile(path):
+            continue
+        try:
+            conn = _sqlite_readonly(path)
+        except (OSError, ValueError):
+            continue
+        try:
+            tables = [row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+            for table in tables:
+                if found:
+                    break
+                if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(table or "")):
+                    continue
+                columns = [row[1] for row in conn.execute(f'PRAGMA table_info("{table}")')]
+                lower = {str(name).lower(): name for name in columns}
+                if "command" not in lower or "labels" not in lower:
+                    continue
+                sql = f'SELECT "{lower["command"]}", "{lower["labels"]}" FROM "{table}"'
+                for command, labels in conn.execute(sql):
+                    if not _command_matches(str(command or ""), filename):
+                        continue
+                    # 呆呆的 labels 是逗号分隔文本，青龙/其它面板可能是 JSON 数组，按「有豆」子串都能认。
+                    if "有豆" in str(labels or ""):
+                        found = True
+                        break
+        except Exception:
+            continue
+        finally:
+            conn.close()
+    _PANEL_BEANS[filename] = found
+    return found
+
+
+def _task_ids(filename: str) -> List[Tuple[str, str]]:
+    """任务表里命令对上这个脚本的编号，带上这个库自己的日志根目录。"""
+    cached = _TASK_IDS.get(filename)
+    if cached is not None:
+        return cached
+    found = []
+    seen = set()
+    for path in _ql_db_candidates() + _daidai_db_candidates():
+        if not os.path.isfile(path):
+            continue
+        root = _db_log_root(path)
+        if not root:
+            continue
+        try:
+            conn = _sqlite_readonly(path)
+        except (OSError, ValueError):
+            continue
+        try:
+            tables = [row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+            for table in tables:
+                if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(table or "")):
+                    continue
+                columns = [row[1] for row in conn.execute(f'PRAGMA table_info("{table}")')]
+                lower = {str(name).lower(): name for name in columns}
+                if "command" not in lower:
+                    continue
+                id_col = lower.get("id") or lower.get("_id") or ""
+                if not id_col:
+                    continue
+                sql = f'SELECT "{id_col}", "{lower["command"]}" FROM "{table}"'
+                for task_id, command in conn.execute(sql):
+                    if not _command_matches(str(command or ""), filename):
+                        continue
+                    text = str(task_id or "").strip()
+                    key = (root, text)
+                    if text and key not in seen:
+                        seen.add(key)
+                        found.append(key)
+        except Exception:
+            continue
+        finally:
+            conn.close()
+    _TASK_IDS[filename] = found
+    return found
+
+
+def _read_banner(path: str) -> str:
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            head = handle.read(8192)
+    except OSError:
+        return ""
+    matched = TASK_BANNER.search(head)
+    if not matched:
+        return ""
+    return matched.group(1).strip()
+
+
+def _folder_banner(folder: str) -> str:
+    """用今天的每一份日志认任务名，没有今天的日志再看最新一份。"""
+    key = os.path.abspath(folder)
+    if key in _DIR_BANNER:
+        return _DIR_BANNER[key]
+    paths = today_logs([folder])
+    if not paths:
+        latest = newest_log([folder])
+        paths = [latest] if latest else []
+    banner = ""
+    for path in paths:
+        banner = _read_banner(path)
+        if banner:
+            break
+    _DIR_BANNER[key] = banner
+    return banner
+
+
+def _index_banners() -> None:
+    global _INDEXED
+    if _INDEXED:
+        return
+    _INDEXED = True
+    for root in log_roots():
+        if not os.path.isdir(root):
+            continue
+        try:
+            names = os.listdir(root)
+        except OSError:
+            continue
+        for name in names:
+            folder = os.path.join(root, name)
+            if not os.path.isdir(folder):
+                continue
+            banner = _folder_banner(folder)
+            if not banner:
+                continue
+            rows = _BY_TASK.setdefault(banner, [])
+            if folder not in rows:
+                rows.append(folder)
+
+
+def task_log_dirs(filename: str, task_name: str) -> List[str]:
+    stem = filename[:-3]
+    found = []
+    seen = set()
+
+    def add(path: str) -> None:
+        if not path or not os.path.isdir(path):
+            return
+        key = os.path.abspath(path)
+        if key in seen:
+            return
+        seen.add(key)
+        found.append(path)
+
+    _index_banners()
+    for folder in _BY_TASK.get(task_name, []):
+        add(folder)
+    for folder in _cron_folders(filename):
+        if os.path.isabs(folder):
+            add(folder)
+            continue
+        for root in log_roots():
+            add(os.path.join(root, folder.replace("/", os.sep)))
+    prefixes = _task_ids(filename)
+    for root, task_id in prefixes:
+        if not os.path.isdir(root):
+            continue
+        prefix = f"task_{task_id}"
+        try:
+            names = os.listdir(root)
+        except OSError:
+            continue
+        for name in names:
+            if name == prefix or name.startswith(prefix + "_"):
+                folder = os.path.join(root, name)
+                banner = _folder_banner(folder)
+                if banner and banner != task_name:
+                    continue
+                add(folder)
+    for root in log_roots():
+        if not os.path.isdir(root):
+            continue
+        try:
+            names = os.listdir(root)
+        except OSError:
+            continue
+        for name in names:
+            folder = os.path.join(root, name)
+            if not _dir_matches(name, stem):
+                continue
+            banner = _folder_banner(folder)
+            if banner and banner != task_name:
+                continue
+            add(folder)
+    return found
+
+
+def _log_key(path: str, name: str) -> Tuple[int, str, float]:
+    try:
+        mtime = os.path.getmtime(path)
+    except OSError:
+        mtime = 0
+    if re.match(r"\d{4}-\d{2}-\d{2}", name):
+        return (1, name, mtime)
+    return (0, "", mtime)
+
+
+def newest_log(folders: Sequence[str]) -> str:
+    best = ""
+    best_key: Tuple[int, str, float] = (0, "", -1)
+    for folder in folders:
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            continue
+        for name in names:
+            if not name.endswith(".log"):
+                continue
+            path = os.path.join(folder, name)
+            if not os.path.isfile(path):
+                continue
+            key = _log_key(path, name)
+            if key > best_key:
+                best_key = key
+                best = path
+    return best
+
+
+def _log_day(path: str) -> str:
+    name = os.path.basename(path)
+    matched = re.match(r"(\d{4})-(\d{2})-(\d{2})", name)
+    if matched:
+        return f"{matched.group(1)}{matched.group(2)}{matched.group(3)}"
+    try:
+        moment = datetime.fromtimestamp(os.path.getmtime(path), EARNINGS_TZ)
+    except OSError:
+        return ""
+    return moment.strftime("%Y%m%d")
+
+
+def today_logs(folders: Sequence[str]) -> List[str]:
+    """这些目录里文件名或修改时间落在今天的日志。"""
+    today = earnings_today()
+    found = []
+    for folder in folders:
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            continue
+        for name in names:
+            if not name.endswith(".log"):
+                continue
+            path = os.path.join(folder, name)
+            if os.path.isfile(path) and _log_day(path) == today:
+                found.append(path)
+    found.sort(key=lambda path: (_log_key(path, os.path.basename(path))), reverse=True)
+    return found
+
+
+def finished_pins(paths: Sequence[str], pins: Sequence[str]) -> set:
+    """今天的每一份日志都看。任意一份里有「账号 处理完毕」就说明这个号跑完了。"""
+    patterns = {}
+    for pin in pins:
+        texts = [re.escape(pin)]
+        encoded = quote(pin, safe="")
+        if encoded != pin:
+            texts.append(re.escape(encoded))
+        patterns[pin] = [re.compile(rf"账号\s+{text}\s+处理完毕") for text in texts]
+    found = set()
+    for path in paths:
+        pending = {pin: rows for pin, rows in patterns.items() if pin not in found}
+        if not pending:
+            break
+        leftover = ""
+        try:
+            handle = open(path, "r", encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        with handle:
+            while pending:
+                chunk = handle.read(256 * 1024)
+                if not chunk:
+                    break
+                data = leftover + chunk
+                done = []
+                for pin, rows in pending.items():
+                    if any(pattern.search(data) for pattern in rows):
+                        found.add(pin)
+                        done.append(pin)
+                for pin in done:
+                    pending.pop(pin, None)
+                leftover = data[-400:]
+    return found
+
+
+def _pin_texts(pin: str) -> set:
+    texts = {pin}
+    encoded = quote(pin, safe="")
+    if encoded != pin:
+        texts.add(encoded)
+    return texts
+
+
+def one_click_marks(paths: Sequence[str], pin: str) -> Dict[str, str]:
+    """一键完成今天的每一份日志都看。按「任务：名称」分段。
+
+    任意一份里出现「账号 处理完毕」就保持完成，后面失败的那份不会把它盖掉。
+    """
+    texts = _pin_texts(pin)
+    marks: Dict[str, str] = {}
+    for path in paths:
+        try:
+            handle = open(path, "r", encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        current = ""
+        seen_header = False
+        with handle:
+            for raw in handle:
+                line = raw.strip()
+                banner = TASK_BANNER.search(line)
+                if banner:
+                    current = banner.group(1).strip()
+                    seen_header = False
+                    continue
+                if not current or current == "一键完成":
+                    continue
+                account = ACCOUNT_LINE.search(line)
+                if account:
+                    if seen_header:
+                        current = ""
+                        continue
+                    seen_header = True
+                    if account.group(1) in texts and marks.get(current) != "done":
+                        marks[current] = "ran"
+                    continue
+                done = DONE_LINE.search(line)
+                if done and done.group(1) in texts:
+                    marks[current] = "done"
+    return marks
+
+
+def ensure_log_dir(filename: str, folders: Sequence[str]) -> str:
+    latest = newest_log(folders)
+    if latest:
+        return os.path.dirname(latest)
+    if folders:
+        return folders[0]
+    for root in log_roots():
+        if not os.path.isdir(root):
+            continue
+        folder = os.path.join(root, f"{os.path.basename(BASE)}_{filename[:-3]}")
+        try:
+            os.makedirs(folder, exist_ok=True)
+        except OSError:
+            continue
+        return folder
+    return ""
+
+
+def run_task(filename: str, pins: Sequence[str], log_dir: str) -> int:
+    env = os.environ.copy()
+    env["PYTHONUNBUFFERED"] = "1"
+    env["JD_ONLY_PINS"] = "&".join(pins)
+    handle = None
+    if log_dir:
+        now = datetime.now(EARNINGS_TZ)
+        stamp = now.strftime("%Y-%m-%d-%H-%M-%S-") + f"{int(now.microsecond / 1000):03d}"
+        try:
+            os.makedirs(log_dir, exist_ok=True)
+            handle = open(os.path.join(log_dir, stamp + ".log"), "w", encoding="utf-8", newline="\n")
+        except OSError as exc:
+            print(f"日志没有写下: {exc}")
+            handle = None
+    proc = subprocess.Popen(
+        [sys.executable, "-u", os.path.join(BASE, filename)],
+        cwd=BASE,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+    )
+    try:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+            if handle is not None:
+                handle.write(line)
+        return proc.wait()
+    finally:
+        if handle is not None:
+            handle.close()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
+def main() -> None:
+    notify()
+    tasks = script_tasks()
+    if not tasks:
+        print("没有找到任务")
+        note_run("ok", failed=0, total=0)
+        return
+    accounts = ready_accounts(start_author=False)
+    if not accounts:
+        raise NoAccounts()
+    pins = [unquote(item.pt_pin) for item in accounts]
+    runnable = []
+    for filename, name in tasks:
+        if any(word in name for word in SKIP_NAMES):
+            print(f"跳过 {name}")
+            continue
+        if panel_disabled(filename):
+            print(f"跳过 {name}：面板已禁用")
+            continue
+        runnable.append((filename, name))
+    runnable.sort(key=lambda item: 0 if panel_has_beans(item[0]) else 1)
+    bean_count = sum(1 for filename, _ in runnable if panel_has_beans(filename))
+    print(f"找到 {len(runnable)} 个任务（有豆 {bean_count} 个先跑，其余 {len(runnable) - bean_count} 个后跑），{len(pins)} 个账号")
+    failed = 0
+    started = 0
+    for index, pin in enumerate(pins, 1):
+        print(f"\n======== 账号{index}/{len(pins)}：{pin} ========")
+        click_logs = today_logs(task_log_dirs(SELF, "一键完成"))
+        marks = one_click_marks(click_logs, pin)
+        for filename, name in runnable:
+            folders = task_log_dirs(filename, name)
+            logs = today_logs(folders)
+            own_done = pin in finished_pins(logs, [pin])
+            if own_done or marks.get(name) == "done":
+                print(f"{name}：今天已完成")
+                continue
+            if logs or marks.get(name) == "ran":
+                print(f"{name}：今天没有顺利跑完")
+            elif newest_log(folders):
+                print(f"{name}：最新日志不是今天")
+            else:
+                print(f"{name}：没有今天的日志")
+            print(f"{name}：开始执行")
+            started += 1
+            code = run_task(filename, [pin], ensure_log_dir(filename, folders))
+            if code != 0:
+                failed += 1
+                print(f"{name}：退出码 {code}")
+    print(f"\n全部任务处理完毕，执行 {started}，失败 {failed}")
+    if failed:
+        note_run("fail", f"{failed}/{started} 个任务失败", failed, started or failed)
+        sys.exit(1)
+    note_run("ok", failed=0, total=started)
+
+
+if __name__ == "__main__":
+    run_entry(main)
