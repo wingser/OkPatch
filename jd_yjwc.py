@@ -5,8 +5,10 @@ new Env('一键完成');
 版本：20261201
 '''
 """
-按账号一轮一轮跑。每个号按脚本顺序从第一个跑到最后一个。
-名单每次从目录里读，不写死。
+按任务一轮一轮跑。名单每次从目录里读，不写死。
+每个任务按顺序来：有豆任务先跑，跑完再跑其余任务；同一个任务今天没跑完的账号一起跑。
+同一个任务有多个账号没跑时，每个账号一个子进程并发启动，账号之间按间隔错开：
+第一个立即启动，之后每个等 JD_CONC_STAGGER_SECONDS 秒（默认 15 秒）。
 
 每个脚本跑之前，都看它自己的今天日志，也看一键完成自己的今天日志。
 青龙在 data/log，目录名是「仓库_脚本_任务编号」，也认任务表里的 log_path。
@@ -27,6 +29,8 @@ import os
 import re
 import subprocess
 import sys
+import threading
+import time
 from datetime import datetime
 from typing import Dict, List, Sequence, Tuple
 from urllib.parse import quote, unquote
@@ -645,45 +649,102 @@ def ensure_log_dir(filename: str, folders: Sequence[str]) -> str:
     return ""
 
 
-def run_task(filename: str, pins: Sequence[str], log_dir: str) -> int:
-    env = os.environ.copy()
-    env["PYTHONUNBUFFERED"] = "1"
-    env["JD_ONLY_PINS"] = "&".join(pins)
-    handle = None
-    if log_dir:
-        now = datetime.now(EARNINGS_TZ)
-        stamp = now.strftime("%Y-%m-%d-%H-%M-%S-") + f"{int(now.microsecond / 1000):03d}"
-        try:
-            os.makedirs(log_dir, exist_ok=True)
-            handle = open(os.path.join(log_dir, stamp + ".log"), "w", encoding="utf-8", newline="\n")
-        except OSError as exc:
-            print(f"日志没有写下: {exc}")
-            handle = None
-    proc = subprocess.Popen(
-        [sys.executable, "-u", os.path.join(BASE, filename)],
-        cwd=BASE,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        bufsize=1,
-    )
+def _stagger_seconds() -> float:
+    """同一任务多个账号并发启动时的间隔秒数，默认 15。"""
+    raw = (os.environ.get("JD_CONC_STAGGER_SECONDS") or "15").strip()
     try:
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            sys.stdout.write(line)
+        seconds = float(raw)
+    except ValueError:
+        seconds = 15.0
+    return max(0.0, seconds)
+
+
+def _safe_filename(text: str) -> str:
+    cleaned = re.sub(r"[^\w.-]", "_", str(text or ""))
+    return cleaned or "account"
+
+
+def _pump_output(prefix: str, stream, handle) -> None:
+    try:
+        for line in iter(stream.readline, ""):
+            sys.stdout.write((prefix + line) if prefix else line)
             sys.stdout.flush()
             if handle is not None:
                 handle.write(line)
-        return proc.wait()
+    except Exception:
+        pass
     finally:
-        if handle is not None:
-            handle.close()
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait()
+        try:
+            stream.close()
+        except Exception:
+            pass
+
+
+def run_task(
+    filename: str,
+    pins: Sequence[str],
+    log_dir: str,
+    interval: float = 0.0,
+) -> List[Tuple[str, int]]:
+    """一个任务按账号并发跑。每个账号一个子进程，按 pin 顺序每隔 interval 秒启动一个。"""
+    base_env = os.environ.copy()
+    base_env["PYTHONUNBUFFERED"] = "1"
+    base_env["JD_CONC_CHILD"] = "1"
+    stamp = ""
+    if log_dir:
+        now = datetime.now(EARNINGS_TZ)
+        stamp = now.strftime("%Y-%m-%d-%H-%M-%S-") + f"{int(now.microsecond / 1000):03d}"
+    show_prefix = len(pins) > 1
+    started = []
+    try:
+        for index, pin in enumerate(pins):
+            if index > 0 and interval > 0:
+                time.sleep(interval)
+            env = base_env.copy()
+            env["JD_ONLY_PINS"] = pin
+            handle = None
+            if log_dir:
+                try:
+                    os.makedirs(log_dir, exist_ok=True)
+                    log_name = stamp + "-" + _safe_filename(pin) + ".log"
+                    handle = open(os.path.join(log_dir, log_name), "w", encoding="utf-8", newline="\n")
+                except OSError as exc:
+                    print(f"日志没有写下: {exc}")
+                    handle = None
+            proc = subprocess.Popen(
+                [sys.executable, "-u", os.path.join(BASE, filename)],
+                cwd=BASE,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+            )
+            prefix = f"[{pin}] " if show_prefix else ""
+            reader = threading.Thread(
+                target=_pump_output,
+                args=(prefix, proc.stdout, handle),
+                daemon=True,
+            )
+            reader.start()
+            started.append((pin, proc, handle, reader))
+        results = []
+        for pin, proc, handle, reader in started:
+            code = proc.wait()
+            reader.join()
+            if handle is not None:
+                handle.close()
+            results.append((pin, code))
+        return results
+    finally:
+        for pin, proc, handle, reader in started:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            if handle is not None and not handle.closed:
+                handle.close()
 
 
 def main() -> None:
@@ -711,29 +772,39 @@ def main() -> None:
     print(f"找到 {len(runnable)} 个任务（有豆 {bean_count} 个先跑，其余 {len(runnable) - bean_count} 个后跑），{len(pins)} 个账号")
     failed = 0
     started = 0
-    for index, pin in enumerate(pins, 1):
-        print(f"\n======== 账号{index}/{len(pins)}：{pin} ========")
-        click_logs = today_logs(task_log_dirs(SELF, "一键完成"))
-        marks = one_click_marks(click_logs, pin)
-        for filename, name in runnable:
-            folders = task_log_dirs(filename, name)
-            logs = today_logs(folders)
-            own_done = pin in finished_pins(logs, [pin])
-            if own_done or marks.get(name) == "done":
-                print(f"{name}：今天已完成")
+    interval = _stagger_seconds()
+    click_logs = today_logs(task_log_dirs(SELF, "一键完成"))
+    marks_by_pin = {pin: one_click_marks(click_logs, pin) for pin in pins}
+    for filename, name in runnable:
+        folders = task_log_dirs(filename, name)
+        logs = today_logs(folders)
+        done_pins = finished_pins(logs, pins)
+        pending = []
+        for pin in pins:
+            marks = marks_by_pin.get(pin, {})
+            if pin in done_pins or marks.get(name) == "done":
+                print(f"{name}：账号 {pin} 今天已完成")
                 continue
             if logs or marks.get(name) == "ran":
-                print(f"{name}：今天没有顺利跑完")
+                print(f"{name}：账号 {pin} 今天没有顺利跑完")
             elif newest_log(folders):
-                print(f"{name}：最新日志不是今天")
+                print(f"{name}：账号 {pin} 最新日志不是今天")
             else:
-                print(f"{name}：没有今天的日志")
-            print(f"{name}：开始执行")
-            started += 1
-            code = run_task(filename, [pin], ensure_log_dir(filename, folders))
+                print(f"{name}：账号 {pin} 没有今天的日志")
+            pending.append(pin)
+        if not pending:
+            continue
+        print(f"\n======== 任务：{name} ========")
+        started += len(pending)
+        detail = f"{len(pending)} 个账号：{'、'.join(pending)}"
+        if len(pending) > 1 and interval > 0:
+            detail += f"，间隔 {interval:g} 秒并发启动"
+        print(f"{name}：开始执行，{detail}")
+        results = run_task(filename, pending, ensure_log_dir(filename, folders), interval)
+        for pin, code in results:
             if code != 0:
                 failed += 1
-                print(f"{name}：退出码 {code}")
+                print(f"{name}：账号 {pin} 退出码 {code}")
     print(f"\n全部任务处理完毕，执行 {started}，失败 {failed}")
     if failed:
         note_run("fail", f"{failed}/{started} 个任务失败", failed, started or failed)
