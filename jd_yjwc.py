@@ -21,6 +21,7 @@ new Env('一键完成');
 面板里没有这条，或库读不到，仍按目录里的脚本跑。自己不再调用自己。
 面板任务标签里有「有豆」的脚本先跑，跑完有豆的再跑其余（无豆或没标签）的脚本；同一档内按脚本顺序。
 放在同级目录（如 OkPatch）运行时，任务脚本从同级的 JDOOK 订阅目录读取和执行，也可用 JDOOK_DIR 指定。
+每次给账号拉起子进程前，都会重新从面板库读取这个账号当前启用的 CK，中途更新环境变量里的 CK 对后续任务立即生效；库里已没有该账号启用的 CK 时跳过该账号。
 
 这次跑出来的输出会再写一份到该任务的日志目录，下次才能看出今天跑过。
 """
@@ -32,7 +33,7 @@ import sys
 import threading
 import time
 from datetime import datetime
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 from urllib.parse import quote, unquote
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -664,6 +665,23 @@ def _safe_filename(text: str) -> str:
     return cleaned or "account"
 
 
+def _fresh_cookie_for(pin: str) -> Optional[str]:
+    """从面板/青龙库现读这个账号启用的 CK。读不到库返回 None，库里没有这个账号返回空串。"""
+    try:
+        from account_common import _ql_cookie_values
+        values = _ql_cookie_values()
+    except Exception:
+        return None
+    if not values:
+        return None
+    for value in values:
+        text = str(value or "")
+        pins = [unquote(item) for item in re.findall(r"pt_pin=([^;\s&\"']+)", text, flags=re.I)]
+        if pin in pins:
+            return text
+    return ""
+
+
 def _pump_output(prefix: str, stream, handle) -> None:
     try:
         for line in iter(stream.readline, ""):
@@ -696,12 +714,20 @@ def run_task(
         stamp = now.strftime("%Y-%m-%d-%H-%M-%S-") + f"{int(now.microsecond / 1000):03d}"
     show_prefix = len(pins) > 1
     started = []
+    results = []
     try:
         for index, pin in enumerate(pins):
             if index > 0 and interval > 0:
                 time.sleep(interval)
             env = base_env.copy()
             env["JD_ONLY_PINS"] = pin
+            fresh = _fresh_cookie_for(pin)
+            if fresh == "":
+                print(f"账号 {pin}：面板里没有启用的 CK，跳过 {filename}")
+                results.append((pin, 0))
+                continue
+            if fresh:
+                env["JD_COOKIE"] = fresh
             handle = None
             if log_dir:
                 try:
@@ -730,7 +756,6 @@ def run_task(
             )
             reader.start()
             started.append((pin, proc, handle, reader))
-        results = []
         for pin, proc, handle, reader in started:
             code = proc.wait()
             reader.join()
