@@ -22,6 +22,7 @@ new Env('一键完成');
 面板任务标签里有「有豆」的脚本先跑，跑完有豆的再跑其余（无豆或没标签）的脚本；同一档内按脚本顺序。
 放在同级目录（如 OkPatch）运行时，任务脚本从同级的 JDOOK 订阅目录读取和执行，也可用 JDOOK_DIR 指定。
 每次给账号拉起子进程前，都会重新从面板库读取这个账号当前启用的 CK，中途更新环境变量里的 CK 对后续任务立即生效；库里已没有该账号启用的 CK 时跳过该账号。
+逐账号输出行（子进程输出和本脚本的逐账号提示）都以 [<pin>#序号] 开头，序号按本轮启动时的账号顺序 1..N，面板实时日志会据此按 #序号 过滤；各任务日志文件里仍写原始无前缀输出。
 
 这次跑出来的输出会再写一份到该任务的日志目录，下次才能看出今天跑过。
 """
@@ -81,7 +82,7 @@ from account_common import (  # noqa: E402
 
 ENV_NAME = re.compile(r"""new Env\(\s*['"](.+?)['"]\s*\)""")
 SKIP_NAMES = ("集电量", "捕鱼", "收益统计", "豆子7天统计")
-TASK_BANNER = re.compile(r"(?m)^任务：(.+?)\s*$")
+TASK_BANNER = re.compile(r"(?m)^(?:\[[^\[\]\s#]+#\d+\] )?任务：(.+?)\s*$")
 DONE_LINE = re.compile(r"账号\s+(\S+)\s+处理完毕")
 ACCOUNT_LINE = re.compile(r"账号\d+/\d+：(\S+)")
 _DIR_BANNER: Dict[str, str] = {}
@@ -91,6 +92,7 @@ _INDEXED = False
 _LOG_ROOTS: List[str] = []
 _PANEL_DISABLED: Dict[str, bool] = {}
 _PANEL_BEANS: Dict[str, bool] = {}
+_PIN_NUMBERS: Dict[str, int] = {}
 
 
 def script_tasks() -> List[Tuple[str, str]]:
@@ -665,6 +667,13 @@ def _safe_filename(text: str) -> str:
     return cleaned or "account"
 
 
+def _pin_prefix(pin: str, fallback: int = 0) -> str:
+    """面板实时日志的账号标签：[<pin>#序号] ，序号按本轮账号顺序。"""
+    number = _PIN_NUMBERS.get(pin) or fallback
+    tag = _safe_filename(pin)
+    return f"[{tag}#{number}] " if number else f"[{tag}] "
+
+
 def _fresh_cookie_for(pin: str) -> Optional[str]:
     """从面板/青龙库现读这个账号启用的 CK。读不到库返回 None，库里没有这个账号返回空串。"""
     try:
@@ -712,18 +721,18 @@ def run_task(
     if log_dir:
         now = datetime.now(EARNINGS_TZ)
         stamp = now.strftime("%Y-%m-%d-%H-%M-%S-") + f"{int(now.microsecond / 1000):03d}"
-    show_prefix = len(pins) > 1
     started = []
     results = []
     try:
         for index, pin in enumerate(pins):
             if index > 0 and interval > 0:
                 time.sleep(interval)
+            prefix = _pin_prefix(pin, index + 1)
             env = base_env.copy()
             env["JD_ONLY_PINS"] = pin
             fresh = _fresh_cookie_for(pin)
             if fresh == "":
-                print(f"账号 {pin}：面板里没有启用的 CK，跳过 {filename}")
+                print(f"{prefix}账号 {pin}：面板里没有启用的 CK，跳过 {filename}")
                 results.append((pin, 0))
                 continue
             if fresh:
@@ -737,6 +746,7 @@ def run_task(
                 except OSError as exc:
                     print(f"日志没有写下: {exc}")
                     handle = None
+            print(f"{prefix}开始执行 {filename}", flush=True)
             proc = subprocess.Popen(
                 [sys.executable, "-u", os.path.join(BASE, filename)],
                 cwd=BASE,
@@ -748,7 +758,6 @@ def run_task(
                 errors="replace",
                 bufsize=1,
             )
-            prefix = f"[{pin}] " if show_prefix else ""
             reader = threading.Thread(
                 target=_pump_output,
                 args=(prefix, proc.stdout, handle),
@@ -783,6 +792,8 @@ def main() -> None:
     if not accounts:
         raise NoAccounts()
     pins = [unquote(item.pt_pin) for item in accounts]
+    _PIN_NUMBERS.clear()
+    _PIN_NUMBERS.update({pin: index for index, pin in enumerate(pins, 1)})
     runnable = []
     for filename, name in tasks:
         if any(word in name for word in SKIP_NAMES):
@@ -805,17 +816,18 @@ def main() -> None:
         logs = today_logs(folders)
         done_pins = finished_pins(logs, pins)
         pending = []
-        for pin in pins:
+        for position, pin in enumerate(pins, 1):
+            prefix = _pin_prefix(pin, position)
             marks = marks_by_pin.get(pin, {})
             if pin in done_pins or marks.get(name) == "done":
-                print(f"{name}：账号 {pin} 今天已完成")
+                print(f"{prefix}{name}：账号 {pin} 今天已完成")
                 continue
             if logs or marks.get(name) == "ran":
-                print(f"{name}：账号 {pin} 今天没有顺利跑完")
+                print(f"{prefix}{name}：账号 {pin} 今天没有顺利跑完")
             elif newest_log(folders):
-                print(f"{name}：账号 {pin} 最新日志不是今天")
+                print(f"{prefix}{name}：账号 {pin} 最新日志不是今天")
             else:
-                print(f"{name}：账号 {pin} 没有今天的日志")
+                print(f"{prefix}{name}：账号 {pin} 没有今天的日志")
             pending.append(pin)
         if not pending:
             continue
@@ -829,7 +841,7 @@ def main() -> None:
         for pin, code in results:
             if code != 0:
                 failed += 1
-                print(f"{name}：账号 {pin} 退出码 {code}")
+                print(f"{_pin_prefix(pin, pins.index(pin) + 1)}{name}：账号 {pin} 退出码 {code}")
     print(f"\n全部任务处理完毕，执行 {started}，失败 {failed}")
     if failed:
         note_run("fail", f"{failed}/{started} 个任务失败", failed, started or failed)
