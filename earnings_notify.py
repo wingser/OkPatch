@@ -7,10 +7,11 @@ new Env('京豆收益通知');
 '''
 """JDOOOK 京豆通知：按账号查询京东服务端接口，推送今日获得京豆、当前余额和即将过期京豆。
 
-不再读取 JDOOOK 的 cache/earnings/*.json。每个账号用 EdgeBridge 动态签 h5st 后请求：
-    bff_rightsCenter_bean       今日获得（type=0，只累计当天正数）
-    bff_rightsCenter_userInfo   当前余额（rs.jingBeans）
-即将过期明细（最近 3 条）接口待抓包后接入，接入前该行显示 —。
+不再读取 JDOOOK 的 cache/earnings/*.json。每个账号用 EdgeBridge 动态签 h5st 后只请求
+bff_rightsCenter_bean（scene=beanTransactions）一个接口：
+    今日获得         type=0 流水里只累计当天正数
+    当前余额         rs.beanTransactions.beanTotal
+    即将过期         rs.beanTransactions.expireTransactions 最近 3 条（日期 数量）
 
 用法：
     python earnings_notify.py                    # 发送通知
@@ -40,7 +41,6 @@ from typing import Any, Dict, List, Optional, Tuple
 EARNINGS_TZ = _dt.timezone(_dt.timedelta(hours=8))
 BEAN_PAGE = "https://pro.m.jd.com/mall/active/4E1fFrgX1eGtWTc5KBNFzXMrh6xn/index.html?babelChannel=ttt1"
 BEAN_API = "https://api.m.jd.com/api"
-USERINFO_API = "https://api.m.jd.com/api?functionId=bff_rightsCenter_userInfo&scene=userInfo"
 H5ST_APP_ID = "35fa0"
 PLUS_APPID = "plus_business"
 
@@ -177,44 +177,32 @@ def describe_error(data: Dict[str, Any]) -> str:
     return reason[:40]
 
 
-def query_balance(bridge, cookie: str, profile, compact, page_send) -> Tuple[Optional[int], Optional[str]]:
-    """当前京豆余额：bff_rightsCenter_userInfo 的 rs.jingBeans。"""
-    body = compact({"scene": "userInfo", "contentType": "28_29"})
-    stamp = str(int(time.time() * 1000))
-    h5st = bridge.sign("bff_rightsCenter_userInfo", body, H5ST_APP_ID, PLUS_APPID, t=stamp)
-    form = {
-        "appid": PLUS_APPID,
-        "functionId": "bff_rightsCenter_userInfo",
-        "body": body,
-        "loginType": "2",
-        "loginWQBiz": "",
-        "xAPIClientLanguage": "zh_CN",
-        "scval": "undefined",
-        "t": stamp,
-        "h5st": h5st,
-        "x-api-eid-token": profile.eid_token,
-    }
-    status, text, _wl = page_send(bridge, USERINFO_API, form, cookie)
-    if status != 200:
-        return None, f"HTTP {status}"
-    try:
-        data = json.loads(text)
-    except ValueError:
-        return None, "返回不是JSON"
-    if not isinstance(data, dict):
-        return None, "返回格式异常"
-    if str(data.get("code")) != "1711000":
-        return None, describe_error(data)
-    rs = data.get("rs") or {}
-    try:
-        return int(rs.get("jingBeans") or 0), None
-    except (TypeError, ValueError):
-        return None, "余额字段异常"
+def parse_expiring(block: Dict[str, Any]) -> Optional[List[Tuple[str, int]]]:
+    """即将过期明细：expireTransactions 按过期日期合并、从近到远排序。"""
+    raw = block.get("expireTransactions")
+    if not isinstance(raw, list):
+        return None
+    merged: Dict[str, int] = {}
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        day = str(item.get("transactionTime") or "").strip().split(" ")[0]
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+            continue
+        try:
+            amount = int(item.get("num") or 0)
+        except (TypeError, ValueError):
+            continue
+        if amount > 0:
+            merged[day] = merged.get(day, 0) + amount
+    return sorted(merged.items())
 
 
-def query_today_income(bridge, cookie: str, profile, compact, page_send, today_text: str) -> Tuple[Optional[int], Optional[str]]:
-    """今日获得京豆：bff_rightsCenter_bean 流水 type=0，只累计当天正数。"""
+def query_bean(bridge, cookie: str, profile, compact, page_send, today_text: str):
+    """bff_rightsCenter_bean 一次拿全：今日获得（type=0 只累计当天正数）、余额、即将过期明细。"""
     total = 0
+    balance: Optional[int] = None
+    expiring: Optional[List[Tuple[str, int]]] = None
     page = 1
     while True:
         body = compact({"scene": "beanTransactions", "type": "0", "pageNo": str(page), "pageSize": "20"})
@@ -234,18 +222,26 @@ def query_today_income(bridge, cookie: str, profile, compact, page_send, today_t
         }
         status, text, _wl = page_send(bridge, BEAN_API, form, cookie)
         if status != 200:
-            return None, f"HTTP {status}"
+            return None, None, None, f"HTTP {status}"
         try:
             data = json.loads(text)
         except ValueError:
-            return None, "返回不是JSON"
+            return None, None, None, "返回不是JSON"
         if not isinstance(data, dict):
-            return None, "返回格式异常"
+            return None, None, None, "返回格式异常"
         if str(data.get("code")) != "1711000":
-            return None, describe_error(data)
+            return None, None, None, describe_error(data)
 
         rs = data.get("rs") or {}
-        block = ((rs.get("beanTransactions") or {}).get("beanTransactionsDetail") or {})
+        bean = rs.get("beanTransactions") or {}
+        if page == 1:
+            raw_total = bean.get("beanTotal")
+            try:
+                balance = int(raw_total) if raw_total not in (None, "") else None
+            except (TypeError, ValueError):
+                return None, None, None, "余额字段异常"
+            expiring = parse_expiring(bean)
+        block = bean.get("beanTransactionsDetail") or {}
         rows = block.get("transactions") or []
         for item in rows:
             if not isinstance(item, dict):
@@ -271,12 +267,9 @@ def query_today_income(bridge, cookie: str, profile, compact, page_send, today_t
         if page > 50:
             break
         time.sleep(1)
-    return total, None
-
-
-def query_expiring(bridge, cookie: str, profile, compact, page_send):
-    """即将过期京豆明细（最近 3 条）。接口抓包后接入：返回 [(YYYY-MM-DD, 数量), ...]。"""
-    return None, None
+    if balance is None:
+        return None, None, None, "缺少余额字段"
+    return total, balance, expiring, None
 
 
 def _failure(reason: str) -> Dict[str, Any]:
@@ -301,16 +294,9 @@ def query_account(account: Dict[str, str], mods, today_text: str) -> Dict[str, A
             cookie=account["cookie"],
             headless="接口会被判定为 403",
         )
-        balance, balance_err = query_balance(bridge, account["cookie"], profile, compact, page_send)
-        if balance_err == "Cookie 已失效":
-            return _failure(balance_err)
-        income, income_err = query_today_income(
+        income, balance, expiring, error = query_bean(
             bridge, account["cookie"], profile, compact, page_send, today_text
         )
-        if income_err == "Cookie 已失效":
-            return _failure(income_err)
-        expiring, expiring_err = query_expiring(bridge, account["cookie"], profile, compact, page_send)
-        error = balance_err or income_err or expiring_err
         if error:
             return _failure(error)
         return {
