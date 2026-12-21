@@ -3,17 +3,18 @@
 '''
 new Env('京豆收益通知');
 30 18 * * * earnings_notify.py
-版本：20261204
+版本：20261221
 '''
-"""JDOOOK 收益统计通知：按账号列出近三天每天的京豆收益，走面板企业微信渠道。
+"""JDOOOK 京豆通知：按账号查询京东服务端接口，推送今日获得京豆、当前余额和即将过期京豆。
 
-默认读取 JDOOOK 的 cache/earnings/*.json，不列具体模块、不显示合计，
-每个账号单独一组，日期和数值写在一起，适合微信/企业微信通知。
+不再读取 JDOOOK 的 cache/earnings/*.json。每个账号用 EdgeBridge 动态签 h5st 后请求：
+    bff_rightsCenter_bean       今日获得（type=0，只累计当天正数）
+    bff_rightsCenter_userInfo   当前余额（rs.jingBeans）
+即将过期明细（最近 3 条）接口待抓包后接入，接入前该行显示 —。
 
 用法：
     python earnings_notify.py                    # 发送通知
     python earnings_notify.py --dry-run          # 只打印通知内容，不发送
-    python earnings_notify.py --days 7           # 统计最近 7 天
     python earnings_notify.py --sub-dir <目录>   # 显式指定 JDOOOK 脚本目录
 
 环境变量：
@@ -30,27 +31,22 @@ import os
 import re
 import sqlite3
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
 EARNINGS_TZ = _dt.timezone(_dt.timedelta(hours=8))
-PIN_RE = re.compile(r"pt_pin=([^;\s&]+)", flags=re.I)
+BEAN_PAGE = "https://pro.m.jd.com/mall/active/4E1fFrgX1eGtWTc5KBNFzXMrh6xn/index.html?babelChannel=ttt1"
+BEAN_API = "https://api.m.jd.com/api"
+USERINFO_API = "https://api.m.jd.com/api?functionId=bff_rightsCenter_userInfo&scene=userInfo"
+H5ST_APP_ID = "35fa0"
+PLUS_APPID = "plus_business"
 
 
 def log(message: str) -> None:
     print(message, flush=True)
-
-
-def day_keys(days: int) -> List[str]:
-    today = _dt.datetime.now(EARNINGS_TZ).date()
-    return [(today - _dt.timedelta(days=offset)).strftime("%Y%m%d")
-            for offset in range(days - 1, -1, -1)]
-
-
-def short_day(key: str) -> str:
-    return f"{key[4:6]}/{key[6:]}"
 
 
 def safe_unquote(value: str) -> str:
@@ -68,6 +64,7 @@ def find_jdook(explicit: str = "") -> str:
         explicit,
         os.environ.get("JDOOK_DIR", ""),
         os.path.join(parent, "addasx233_JDOOOK"),
+        os.path.join(parent, "JDOOOK"),
         os.path.join(grand, "addasx233_JDOOOK"),
         os.path.join(grand, "scripts", "addasx233_JDOOOK"),
         r"D:\Program Files\daidai-panel-windows-amd64\Dumb-Panel\scripts\addasx233_JDOOOK",
@@ -81,9 +78,9 @@ def find_jdook(explicit: str = "") -> str:
         if path in seen:
             continue
         seen.add(path)
-        if os.path.isdir(os.path.join(path, "cache", "earnings")):
+        if os.path.isfile(os.path.join(path, "_boot.py")):
             return path
-    raise RuntimeError("找不到 JDOOOK 收益缓存目录；请用 --sub-dir 或 JDOOK_DIR 指定")
+    raise RuntimeError("找不到 JDOOOK 脚本目录；请用 --sub-dir 或 JDOOK_DIR 指定")
 
 
 def find_db(explicit: str = "") -> str:
@@ -111,83 +108,269 @@ def find_db(explicit: str = "") -> str:
     raise RuntimeError("找不到面板数据库；请用 --db 或 DAIDAI_DB 指定")
 
 
-def load_pin_remarks(db_path: str) -> Dict[str, str]:
-    remarks: Dict[str, str] = {}
+def parse_cookies(raw: Any) -> List[Tuple[str, str]]:
+    """从面板 JD_COOKIE 的值里取出 (pt_key, 原始 pt_pin)。"""
+    text = str(raw or "")
+    if "pt_key=" not in text or "pt_pin=" not in text:
+        return []
+    pairs: List[Tuple[str, str]] = []
+    chunks = re.split(r"[&\r\n]+|(?<=;)(?=pt_key=)", text, flags=re.I)
+    for chunk in chunks:
+        key = re.search(r"pt_key=([^;\s&]+)", chunk, flags=re.I)
+        pin = re.search(r"pt_pin=([^;\s&]+)", chunk, flags=re.I)
+        if key and pin:
+            pairs.append((key.group(1), pin.group(1)))
+    return pairs
+
+
+def load_accounts(db_path: str) -> List[Dict[str, str]]:
+    """读取面板里启用的 JD_COOKIE。备注名没有时用 pin。"""
+    uri = "file:" + os.path.abspath(db_path).replace("\\", "/") + "?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=2)
     try:
-        uri = "file:" + os.path.abspath(db_path).replace("\\", "/") + "?mode=ro"
-        conn = sqlite3.connect(uri, uri=True, timeout=2)
-        try:
-            rows = conn.execute(
-                "SELECT value, remarks FROM env_vars WHERE name = 'JD_COOKIE'"
-            ).fetchall()
-        finally:
-            conn.close()
-    except Exception:
-        return remarks
+        columns = {row[1] for row in conn.execute('PRAGMA table_info("env_vars")')}
+        if "enabled" in columns:
+            sql = 'SELECT value, remarks FROM env_vars WHERE name = ? AND enabled = 1 ORDER BY id'
+        else:
+            sql = 'SELECT value, remarks FROM env_vars WHERE name = ? ORDER BY id'
+        rows = conn.execute(sql, ("JD_COOKIE",)).fetchall()
+    finally:
+        conn.close()
+
+    accounts: List[Dict[str, str]] = []
+    seen = set()
     for value, remark in rows:
-        for raw in PIN_RE.findall(str(value or "")):
-            pin = safe_unquote(raw).strip()
-            text = str(remark or "").strip() or pin
-            if pin and pin not in remarks:
-                remarks[pin] = text
-    return remarks
+        for key, raw_pin in parse_cookies(value):
+            pin = safe_unquote(raw_pin).strip()
+            if not pin or pin in seen:
+                continue
+            seen.add(pin)
+            accounts.append({
+                "pin": pin,
+                "name": str(remark or "").strip() or pin,
+                "cookie": f"pt_key={key};pt_pin={raw_pin};",
+            })
+    accounts.sort(key=lambda item: (item["name"] or item["pin"]).lower())
+    return accounts
 
 
-def bean_sum(day_data: Any) -> int:
-    if not isinstance(day_data, dict):
-        return 0
+def load_jdook_modules(jdook_dir: str):
+    """引导 JDOOOK 密文加载器，取出动态签名和请求要用的模块。"""
+    if jdook_dir not in sys.path:
+        sys.path.insert(0, jdook_dir)
+    import _boot  # noqa: F401  装上密文加载器
+    from account_common import load_profile
+    from edge_bridge import EdgeBridge, H5stError, page_send
+    from task_common import compact
+    return load_profile, EdgeBridge, H5stError, page_send, compact
+
+
+def describe_error(data: Dict[str, Any]) -> str:
+    code = str(data.get("code") or "").strip()
+    msg = str(data.get("msg") or data.get("message") or data.get("echo") or "").strip()
+    text = f"{code} {msg}".strip()
+    if any(word in text for word in ("未登录", "请先登录", "登录失效", "登录已失效", "not login", "notLogin", "no login")):
+        return "Cookie 已失效"
+    if not msg and not code:
+        return "接口返回异常"
+    reason = f"code={code} {msg}".strip() if code and msg else (msg or f"code={code}")
+    return reason[:40]
+
+
+def query_balance(bridge, cookie: str, profile, compact, page_send) -> Tuple[Optional[int], Optional[str]]:
+    """当前京豆余额：bff_rightsCenter_userInfo 的 rs.jingBeans。"""
+    body = compact({"scene": "userInfo", "contentType": "28_29"})
+    stamp = str(int(time.time() * 1000))
+    h5st = bridge.sign("bff_rightsCenter_userInfo", body, H5ST_APP_ID, PLUS_APPID, t=stamp)
+    form = {
+        "appid": PLUS_APPID,
+        "functionId": "bff_rightsCenter_userInfo",
+        "body": body,
+        "loginType": "2",
+        "loginWQBiz": "",
+        "xAPIClientLanguage": "zh_CN",
+        "scval": "undefined",
+        "t": stamp,
+        "h5st": h5st,
+        "x-api-eid-token": profile.eid_token,
+    }
+    status, text, _wl = page_send(bridge, USERINFO_API, form, cookie)
+    if status != 200:
+        return None, f"HTTP {status}"
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None, "返回不是JSON"
+    if not isinstance(data, dict):
+        return None, "返回格式异常"
+    if str(data.get("code")) != "1711000":
+        return None, describe_error(data)
+    rs = data.get("rs") or {}
+    try:
+        return int(rs.get("jingBeans") or 0), None
+    except (TypeError, ValueError):
+        return None, "余额字段异常"
+
+
+def query_today_income(bridge, cookie: str, profile, compact, page_send, today_text: str) -> Tuple[Optional[int], Optional[str]]:
+    """今日获得京豆：bff_rightsCenter_bean 流水 type=0，只累计当天正数。"""
     total = 0
-    for item in day_data.values():
-        if not isinstance(item, dict):
-            continue
+    page = 1
+    while True:
+        body = compact({"scene": "beanTransactions", "type": "0", "pageNo": str(page), "pageSize": "20"})
+        stamp = str(int(time.time() * 1000))
+        h5st = bridge.sign("bff_rightsCenter_bean", body, H5ST_APP_ID, PLUS_APPID, t=stamp)
+        form = {
+            "appid": PLUS_APPID,
+            "functionId": "bff_rightsCenter_bean",
+            "body": body,
+            "loginType": "2",
+            "t": stamp,
+            "h5st": h5st,
+            "x-api-eid-token": profile.eid_token,
+            "xAPIClientLanguage": "zh_CN",
+            "xAPIRegion": "CN",
+            "xAPICurrency": "CNY",
+        }
+        status, text, _wl = page_send(bridge, BEAN_API, form, cookie)
+        if status != 200:
+            return None, f"HTTP {status}"
         try:
-            total += max(int(item.get("beans") or 0), 0)
-        except (TypeError, ValueError):
-            continue
-    return total
-
-
-def load_earnings(jdook_dir: str, days: List[str], remarks: Dict[str, str]) -> List[Dict[str, Any]]:
-    folder = os.path.join(jdook_dir, "cache", "earnings")
-    rows: List[Dict[str, Any]] = []
-    for name in sorted(os.listdir(folder)):
-        if not name.endswith(".json"):
-            continue
-        path = os.path.join(folder, name)
-        try:
-            with open(path, "r", encoding="utf-8") as handle:
-                data = json.load(handle)
-        except (OSError, ValueError) as exc:
-            log(f"跳过 {name}：读取失败 {exc}")
-            continue
+            data = json.loads(text)
+        except ValueError:
+            return None, "返回不是JSON"
         if not isinstance(data, dict):
-            continue
-        pin = safe_unquote(data.get("pin") or name[:-5]).strip()
-        if not pin:
-            continue
-        by_day = data.get("days") if isinstance(data.get("days"), dict) else {}
-        daily = [bean_sum(by_day.get(day)) for day in days]
-        rows.append({
-            "pin": pin,
-            "name": remarks.get(pin) or pin,
-            "daily": daily,
-            "total": sum(daily),
-        })
-    rows.sort(key=lambda item: (item["name"] or item["pin"]).lower())
-    return rows
+            return None, "返回格式异常"
+        if str(data.get("code")) != "1711000":
+            return None, describe_error(data)
+
+        rs = data.get("rs") or {}
+        block = ((rs.get("beanTransactions") or {}).get("beanTransactionsDetail") or {})
+        rows = block.get("transactions") or []
+        for item in rows:
+            if not isinstance(item, dict):
+                continue
+            day = str(item.get("transactionTime") or "").strip().split(" ")[0]
+            if day != today_text:
+                continue
+            try:
+                num = int(item.get("num") or 0)
+            except (TypeError, ValueError):
+                continue
+            if num > 0:
+                total += num
+        if not rows:
+            break
+        last_day = str(rows[-1].get("transactionTime") or "").strip().split(" ")[0]
+        if last_day and last_day != today_text:
+            break
+        has_next = block.get("hasNextPage")
+        if has_next in (False, None, 0, "false", "False", "0"):
+            break
+        page += 1
+        if page > 50:
+            break
+        time.sleep(1)
+    return total, None
 
 
-def format_message(rows: List[Dict[str, Any]], days: List[str], daily: bool = True) -> str:
-    labels = [short_day(day) for day in days]
-    title = f"京豆收益｜{labels[0]}-{labels[-1]}"
-    lines = [title, ""]
-    for index, row in enumerate(rows):
-        name = row["name"] or row["pin"]
-        parts = [f"{label} +{value}" for label, value in zip(labels, row["daily"])]
-        lines.append(f"【{name}】")
-        lines.append(" ｜ ".join(parts))
-        if index < len(rows) - 1:
-            lines.append("")
+def query_expiring(bridge, cookie: str, profile, compact, page_send):
+    """即将过期京豆明细（最近 3 条）。接口抓包后接入：返回 [(YYYY-MM-DD, 数量), ...]。"""
+    return None, None
+
+
+def _failure(reason: str) -> Dict[str, Any]:
+    text = " ".join(str(reason or "未知错误").split())
+    return {"failed": True, "error": text[:60] or "未知错误"}
+
+
+def query_account(account: Dict[str, str], mods, today_text: str) -> Dict[str, Any]:
+    load_profile, EdgeBridge, H5stError, page_send, compact = mods
+    try:
+        profile = load_profile(account["pin"])
+    except Exception:
+        profile = None
+    if profile is None or not str(getattr(profile, "user_agent", "") or "").strip():
+        return _failure("缺少设备信息")
+
+    bridge = None
+    try:
+        bridge = EdgeBridge(
+            profile.user_agent,
+            BEAN_PAGE,
+            cookie=account["cookie"],
+            headless="接口会被判定为 403",
+        )
+        balance, balance_err = query_balance(bridge, account["cookie"], profile, compact, page_send)
+        if balance_err == "Cookie 已失效":
+            return _failure(balance_err)
+        income, income_err = query_today_income(
+            bridge, account["cookie"], profile, compact, page_send, today_text
+        )
+        if income_err == "Cookie 已失效":
+            return _failure(income_err)
+        expiring, expiring_err = query_expiring(bridge, account["cookie"], profile, compact, page_send)
+        error = balance_err or income_err or expiring_err
+        if error:
+            return _failure(error)
+        return {
+            "failed": False,
+            "income": income or 0,
+            "balance": balance or 0,
+            "expiring": expiring,
+        }
+    except Exception as exc:
+        message = str(exc).strip().splitlines()[0] if str(exc).strip() else exc.__class__.__name__
+        return _failure(message)
+    finally:
+        if bridge is not None:
+            try:
+                bridge.close()
+            except Exception:
+                pass
+
+
+def query_with_retry(account: Dict[str, str], mods, today_text: str, attempts: int = 2) -> Dict[str, Any]:
+    result: Dict[str, Any] = {}
+    for attempt in range(1, attempts + 1):
+        result = query_account(account, mods, today_text)
+        if not result.get("failed"):
+            return result
+        reason = str(result.get("error") or "")
+        if attempt >= attempts or "Cookie 已失效" in reason or "缺少设备信息" in reason:
+            return result
+        log(f"  {account['name']} 查询失败（{reason}），重试一次")
+        time.sleep(2)
+    return result
+
+
+def fmt_num(value: Any) -> str:
+    try:
+        return f"{int(value):,}"
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def format_message(rows: List[Tuple[Dict[str, str], Dict[str, Any]]], now: _dt.datetime) -> str:
+    lines = [f"🧾 京豆日报 · {now.strftime('%m/%d %H:%M')}"]
+    for account, result in rows:
+        lines.append("")
+        lines.append(f"👤 {account['name']}")
+        if result.get("failed"):
+            lines.append(f"今日获得：查询失败（{result.get('error') or '未知错误'}）")
+            lines.append("当前余额：—")
+            lines.append("即将过期：—")
+            continue
+        lines.append(f"今日获得：+{fmt_num(result.get('income'))} 京豆")
+        lines.append(f"当前余额：{fmt_num(result.get('balance'))} 京豆")
+        expiring = result.get("expiring")
+        if expiring is None:
+            lines.append("即将过期：—")
+        elif not expiring:
+            lines.append("即将过期：暂无")
+        else:
+            parts = [f"{day} {fmt_num(amount)}" for day, amount in expiring[:3]]
+            lines.append("即将过期：" + " ｜ ".join(parts))
     return "\n".join(lines)
 
 
@@ -326,31 +509,34 @@ def send_notice(channel: Dict[str, Any], content: str) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="JDOOOK 京豆收益通知")
+    parser = argparse.ArgumentParser(description="JDOOOK 京豆查询通知")
     parser.add_argument("--sub-dir", default="", help="JDOOOK 脚本目录（默认自动寻找）")
     parser.add_argument("--db", default="", help="面板数据库 daidai.db（默认自动寻找）")
-    parser.add_argument("--days", type=int, default=3, help="统计最近 N 天，默认 3")
-    parser.add_argument("--daily", action="store_true", help="兼容旧参数；默认已显示每日明细")
     parser.add_argument("--channel", default=os.environ.get("NOTIFY_CHANNEL_NAME", ""), help="通知渠道名称")
     parser.add_argument("--dry-run", action="store_true", help="只打印通知内容，不发送")
     args = parser.parse_args()
 
-    if args.days < 1:
-        parser.error("--days 至少为 1")
-
     jdook_dir = find_jdook(args.sub_dir)
-    days = day_keys(args.days)
-    try:
-        db_path = find_db(args.db)
-    except RuntimeError:
-        if not args.dry_run:
-            raise
-        db_path = ""
-    remarks = load_pin_remarks(db_path) if db_path else {}
-    rows = load_earnings(jdook_dir, days, remarks)
-    if not rows:
-        raise RuntimeError(f"{jdook_dir} 下没有收益缓存")
-    content = format_message(rows, days, args.daily)
+    db_path = find_db(args.db)
+    accounts = load_accounts(db_path)
+    if not accounts:
+        raise RuntimeError("面板数据库里没有启用的 JD_COOKIE")
+    mods = load_jdook_modules(jdook_dir)
+
+    now = _dt.datetime.now(EARNINGS_TZ)
+    today_text = now.strftime("%Y-%m-%d")
+    rows: List[Tuple[Dict[str, str], Dict[str, Any]]] = []
+    for account in accounts:
+        log(f"查询 {account['name']}…")
+        result = query_with_retry(account, mods, today_text)
+        rows.append((account, result))
+        if result.get("failed"):
+            log(f"  {account['name']} 查询失败：{result.get('error')}")
+        else:
+            log(f"  {account['name']} 今日 +{result.get('income')} 余额 {result.get('balance')}")
+
+    content = format_message(rows, now)
+    log("")
     log(content)
 
     if args.dry_run:
