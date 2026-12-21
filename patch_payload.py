@@ -47,6 +47,8 @@ MARK = "__my_invite_helper"
 # 只有当前原文与基线完全一致才打补丁；上游改了 account_common.py 就跳过并报错。
 ACCOUNT_PAYLOAD = "account_common.py.bin"
 ACCOUNT_BASELINE = os.path.join("baseline", "account_common.py")
+FARM_PAYLOAD = "jd_mobileFarm.py.bin"
+FARM_BASELINE = os.path.join("baseline", "jd_mobileFarm.py")
 
 # 按顺序叠加的补丁块。每块是一组 (原文, 新文)，整块里的每处都必须在基线中唯一命中。
 # 新增补丁直接往列表末尾加即可：已打过前几项的旧文件会自动补齐到最终状态。
@@ -851,6 +853,72 @@ def patch_simple_source(src, name):
         changes.append(rule["name"])
     return src, changes
 
+
+def _simple_stages(rules, baseline_text):
+    """从基线依次叠加补丁规则，返回每个阶段的源码；规则不能唯一命中的返回 None。"""
+    stages = [baseline_text]
+    current = baseline_text
+    for rule in rules:
+        if current.count(rule["old"]) != 1:
+            return None
+        current = current.replace(rule["old"], rule["new"], 1)
+        stages.append(current)
+    return stages
+
+
+def _apply_simple_blocks(src, rules):
+    """在任意源码上逐条叠加尚未打过的补丁规则；返回 (current, applied, failed)。"""
+    current = src
+    applied = []
+    failed = []
+    for rule in rules:
+        if rule["mark"] in current:
+            continue
+        count = current.count(rule["old"])
+        if count != 1:
+            failed.append((rule["name"], rule["old"], count))
+            break
+        current = current.replace(rule["old"], rule["new"], 1)
+        applied.append(rule["name"])
+    return current, applied, failed
+
+
+def patch_farm_source(src, baseline_text):
+    """带基线的 jd_mobileFarm.py 补丁。
+
+    返回 (new_source, status, detail)：
+      patched / already / patched-upstream / already-upstream - 可安全写回或已是最终态
+      changed - 上游改动触及补丁块，必须主动报错并让本次更新失败
+      no-baseline / missing-block - 基线不可用，必须报错并让本次更新失败
+    """
+    rules = SIMPLE_PATCHES[FARM_PAYLOAD]
+    if baseline_text is None:
+        return src, "no-baseline", "缺少基线文件 " + FARM_BASELINE
+    stages = _simple_stages(rules, baseline_text)
+    if stages is None:
+        return src, "missing-block", "基线里找不到唯一的待替换代码块"
+    for index, stage in enumerate(stages):
+        if src != stage:
+            continue
+        if index == len(stages) - 1:
+            return src, "already", ""
+        applied = ",".join(rule["name"] for rule in rules[:index]) or "基线"
+        return stages[-1], "patched", "从 %s 补齐到最终态" % applied
+
+    # 整篇对不上基线：上游改过农场脚本。只要补丁块仍唯一命中就允许继续，
+    # 否则必须整次更新失败，避免留下半新半旧或漏掉通知的订阅目录。
+    current, applied, failed = _apply_simple_blocks(src, rules)
+    if failed:
+        name, old, count = failed[0]
+        snippet = " ".join(old.strip().splitlines())[:80]
+        return src, "changed", "上游改动触及补丁块 %s（命中 %d 次）：%s" % (name, count, snippet)
+    missing = [rule["name"] for rule in rules if rule["mark"] not in current]
+    if missing:
+        return src, "changed", "补丁块未全部就位: " + ",".join(missing)
+    if not applied:
+        return src, "already-upstream", "上游有变动，补丁已全部就位"
+    return current, "patched-upstream", "上游有变动但补丁块未受影响，已补齐 %s" % ",".join(applied)
+
 HELPER = '''\n# ==== {mark} begin: 从 JSON 取自己的助力码，绝不回落作者码 ====
 import json as _my_json
 import os as _my_os
@@ -1138,6 +1206,47 @@ def main():
             log("NOTE account_common 上游有变动，但不影响补丁块：%s" % account_detail)
         log("OK account_common 基线校验通过 (%s)" % account_status)
 
+    # 农场脚本同样做基线前置校验：补丁块一旦被上游改动就整次更新失败，
+    # 上游改动不影响补丁块时继续补丁并成功。
+    farm_path = next((p for p in blobs if os.path.basename(p) == FARM_PAYLOAD), None)
+    farm_pending = None
+    farm_done = False
+    farm_detail = ""
+    if farm_path is not None:
+        farm_baseline_path = os.path.join(script_dir, FARM_BASELINE)
+        farm_baseline_text = None
+        if os.path.isfile(farm_baseline_path):
+            with open(farm_baseline_path, "r", encoding="utf-8", newline="") as handle:
+                farm_baseline_text = normalize_newlines(handle.read())
+        else:
+            log("ERROR 农场基线文件不存在: " + farm_baseline_path)
+        with open(farm_path, "rb") as handle:
+            farm_blob = handle.read()
+        try:
+            farm_source = normalize_newlines(decrypt(KEY, farm_blob).decode("utf-8"))
+        except Exception as exc:
+            log("ERROR jd_mobileFarm.py 解密失败: %s" % exc)
+            log("=== END FAIL ===")
+            return 1
+        farm_new, farm_status, farm_detail = patch_farm_source(farm_source, farm_baseline_text)
+        if farm_status not in ("patched", "already", "patched-upstream", "already-upstream"):
+            log("ERROR jd_mobileFarm.py.bin 跳过全部 patch: %s (%s)。"
+                "补丁可能失效，请检查基线 %s 与上游 jd_mobileFarm.py，确认后重新生成基线。"
+                % (farm_status, farm_detail, FARM_BASELINE))
+            log("=== END FAIL ===")
+            return 1
+        if farm_status in ("patched", "patched-upstream"):
+            try:
+                compile(farm_new, farm_path, "exec")
+            except SyntaxError as exc:
+                log("ERROR jd_mobileFarm.py 补丁后语法错误: %s" % exc)
+                log("=== END FAIL ===")
+                return 1
+            farm_pending = farm_new
+        if farm_status.endswith("-upstream"):
+            log("NOTE jd_mobileFarm 上游有变动，但不影响补丁块：%s" % farm_detail)
+        log("OK jd_mobileFarm 基线校验通过 (%s)" % farm_status)
+
     patched = 0
     already = 0
     migrated = 0
@@ -1160,6 +1269,24 @@ def main():
                     with open(blob_path, "wb") as handle:
                         handle.write(encrypt(KEY, account_pending.encode("utf-8")))
                 account_done = True
+            continue
+        if name == FARM_PAYLOAD:
+            if farm_pending is None:
+                already += 1
+                log("ALREADY jd_mobileFarm.py.bin: " + ",".join(
+                    rule["name"] for rule in SIMPLE_PATCHES[FARM_PAYLOAD]))
+            else:
+                patched += 1
+                log("%s %s: %s%s" % (
+                    "DRY  " if dry_run else "PATCH",
+                    os.path.relpath(blob_path, root),
+                    ",".join(rule["name"] for rule in SIMPLE_PATCHES[FARM_PAYLOAD]),
+                    (" (" + farm_detail + ")") if farm_detail else "",
+                ))
+                if not dry_run:
+                    with open(blob_path, "wb") as handle:
+                        handle.write(encrypt(KEY, farm_pending.encode("utf-8")))
+                farm_done = True
             continue
         if name in SIMPLE_PATCHES:
             with open(blob_path, "rb") as handle:
@@ -1222,7 +1349,8 @@ def main():
     done = patched + already + migrated + guarded
     expected = len(present)
     account_handled = account_pending is None or account_done
-    verdict = "OK" if expected and done == expected and account_handled else "FAIL"
+    farm_handled = farm_pending is None or farm_done
+    verdict = "OK" if expected and done == expected and account_handled and farm_handled else "FAIL"
     log("%s patched %d/%d present payload(s) (new=%d migrated=%d already=%d guarded=%d)%s" % (
         verdict, done, expected, patched, migrated, already, guarded,
         " [dry-run]" if dry_run else ""))

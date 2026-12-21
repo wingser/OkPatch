@@ -1,3 +1,4 @@
 baseline/account_common.py text eol=lf
+baseline/jd_mobileFarm.py text eol=lf
 *.py text eol=lf
 *.json text eol=lf
