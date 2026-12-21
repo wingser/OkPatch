@@ -7,6 +7,7 @@ new Env('京豆收益通知');
 '''
 """JDOOOK 京豆通知：按账号查询京东服务端接口，推送今日获得京豆、当前余额和即将过期京豆。
 
+并附带农场收获后 7 天内（含当天）的未使用优惠券提示，数据来自 cache/farm_coupon.json。
 不再读取 JDOOOK 的 cache/earnings/*.json。每个账号用 EdgeBridge 动态签 h5st 后只请求
 bff_rightsCenter_bean（scene=beanTransactions）一个接口：
     今日获得         type=0 流水里只累计当天正数
@@ -43,6 +44,8 @@ BEAN_PAGE = "https://pro.m.jd.com/mall/active/4E1fFrgX1eGtWTc5KBNFzXMrh6xn/index
 BEAN_API = "https://api.m.jd.com/api"
 H5ST_APP_ID = "35fa0"
 PLUS_APPID = "plus_business"
+FARM_COUPON_STATE = os.path.join("cache", "farm_coupon.json")
+FARM_COUPON_DAYS = 7
 
 
 def log(message: str) -> None:
@@ -152,6 +155,47 @@ def load_accounts(db_path: str) -> List[Dict[str, str]]:
             })
     accounts.sort(key=lambda item: (item["name"] or item["pin"]).lower())
     return accounts
+
+
+def load_farm_coupons(jdook_dir: str) -> Dict[str, Dict[str, str]]:
+    """读取农场补丁写入的优惠券收获记录：{pt_pin: {amount, date}}。"""
+    path = os.path.join(jdook_dir, FARM_COUPON_STATE)
+    if not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    coupons: Dict[str, Dict[str, str]] = {}
+    for pin, item in data.items():
+        if not isinstance(item, dict):
+            continue
+        amount = str(item.get("amount") or "").strip()
+        day = str(item.get("date") or "").strip()
+        if not pin or not amount or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+            continue
+        coupons[str(pin)] = {"amount": amount, "date": day}
+    return coupons
+
+
+def active_coupon(
+    coupons: Dict[str, Dict[str, str]], pin: str, today: _dt.date
+) -> Optional[Dict[str, str]]:
+    """收获日期起 7 天内（含当天）仍提示未使用，不判断是否真的未使用。"""
+    item = coupons.get(str(pin or ""))
+    if not item:
+        return None
+    try:
+        harvest = _dt.datetime.strptime(item["date"], "%Y-%m-%d").date()
+    except ValueError:
+        return None
+    age = (today - harvest).days
+    if age < 0 or age >= FARM_COUPON_DAYS:
+        return None
+    return item
 
 
 def load_jdook_modules(jdook_dir: str):
@@ -337,8 +381,14 @@ def fmt_num(value: Any) -> str:
         return str(value)
 
 
-def format_message(rows: List[Tuple[Dict[str, str], Dict[str, Any]]], now: _dt.datetime) -> str:
+def format_message(
+    rows: List[Tuple[Dict[str, str], Dict[str, Any]]],
+    now: _dt.datetime,
+    coupons: Optional[Dict[str, Dict[str, str]]] = None,
+) -> str:
     lines = [f"🧾 京豆日报 · {now.strftime('%m/%d %H:%M')}"]
+    today = now.date()
+    coupons = coupons or {}
     for account, result in rows:
         lines.append("")
         lines.append(f"👤 {account['name']}")
@@ -346,17 +396,20 @@ def format_message(rows: List[Tuple[Dict[str, str], Dict[str, Any]]], now: _dt.d
             lines.append(f"今日获得：查询失败（{result.get('error') or '未知错误'}）")
             lines.append("当前余额：—")
             lines.append("即将过期：—")
-            continue
-        lines.append(f"今日获得：+{fmt_num(result.get('income'))} 京豆")
-        lines.append(f"当前余额：{fmt_num(result.get('balance'))} 京豆")
-        expiring = result.get("expiring")
-        if expiring is None:
-            lines.append("即将过期：—")
-        elif not expiring:
-            lines.append("即将过期：暂无")
         else:
-            parts = [f"{day} {fmt_num(amount)}" for day, amount in expiring[:3]]
-            lines.append("即将过期：" + " ｜ ".join(parts))
+            lines.append(f"今日获得：+{fmt_num(result.get('income'))} 京豆")
+            lines.append(f"当前余额：{fmt_num(result.get('balance'))} 京豆")
+            expiring = result.get("expiring")
+            if expiring is None:
+                lines.append("即将过期：—")
+            elif not expiring:
+                lines.append("即将过期：暂无")
+            else:
+                parts = [f"{day} {fmt_num(amount)}" for day, amount in expiring[:3]]
+                lines.append("即将过期：" + " ｜ ".join(parts))
+        coupon = active_coupon(coupons, account.get("pin", ""), today)
+        if coupon:
+            lines.append(f"当前有优惠券未使用：{coupon['amount']}元")
     return "\n".join(lines)
 
 
@@ -508,6 +561,7 @@ def main() -> int:
     if not accounts:
         raise RuntimeError("面板数据库里没有启用的 JD_COOKIE")
     mods = load_jdook_modules(jdook_dir)
+    coupons = load_farm_coupons(jdook_dir)
 
     now = _dt.datetime.now(EARNINGS_TZ)
     today_text = now.strftime("%Y-%m-%d")
@@ -521,7 +575,7 @@ def main() -> int:
         else:
             log(f"  {account['name']} 今日 +{result.get('income')} 余额 {result.get('balance')}")
 
-    content = format_message(rows, now)
+    content = format_message(rows, now, coupons)
     log("")
     log(content)
 

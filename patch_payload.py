@@ -573,6 +573,229 @@ PLANS = {
 
 # 新上游把作者码改成服务器下发，脚本里不再有硬编码常量可清。
 # 统一关掉 author_open()，所有走 author_code() 的脚本就都不会助力作者。
+FARM_NOTICE_HELPER = r'''# __daidai_farm_done_helper: 种植完成通知 + 记录优惠券，供 OkPatch/earnings_notify.py 读取
+def _farm_coupon_notice(cookie, value):
+    import datetime as _dt
+    import json as _fj
+    import os as _fo
+    import re as _fr
+    import sqlite3 as _fs
+    import sys as _fsys
+    import time as _ft
+    import urllib.request as _fu
+    from urllib.parse import unquote as _funquote
+
+    matched_pin = _fr.search(r"pt_pin=([^;\s&]+)", str(cookie or ""), flags=_fr.I)
+    pin = _funquote(matched_pin.group(1)).strip() if matched_pin else ""
+    value = str(value or "").strip()
+    now = _dt.datetime.now(_dt.timezone(_dt.timedelta(hours=8)))
+    today = now.strftime("%Y-%m-%d")
+    state_path = _fo.path.join(ROOT_DIR, "cache", "farm_coupon.json")
+    lock_path = state_path + ".lock"
+
+    def load_state():
+        try:
+            with open(state_path, "r", encoding="utf-8") as handle:
+                data = _fj.load(handle)
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def save_state(data):
+        try:
+            _fo.makedirs(_fo.path.dirname(state_path), exist_ok=True)
+            temporary = state_path + ".tmp"
+            with open(temporary, "w", encoding="utf-8", newline="\n") as handle:
+                _fj.dump(data, handle, ensure_ascii=False, indent=2)
+                handle.write("\n")
+            _fo.replace(temporary, state_path)
+        except OSError as exc:
+            print(f"优惠券状态保存失败：{exc}")
+
+    def db_paths():
+        found = []
+        raw_db = (_fo.environ.get("DB_PATH") or "").strip()
+        if raw_db:
+            found.append(raw_db)
+        raw_dir = (_fo.environ.get("DATA_DIR") or "").strip()
+        if raw_dir:
+            found.append(_fo.path.join(raw_dir, "daidai.db"))
+        found.append("/app/Dumb-Panel/daidai.db")
+        starts = [_fo.getcwd(), ROOT_DIR]
+        if _fsys.argv and _fsys.argv[0]:
+            starts.append(_fo.path.dirname(_fo.path.abspath(_fsys.argv[0])))
+        seen = set()
+        for start in starts:
+            current = _fo.path.abspath(start or ".")
+            for _ in range(6):
+                if current in seen:
+                    break
+                seen.add(current)
+                found.append(_fo.path.join(current, "daidai.db"))
+                parent = _fo.path.dirname(current)
+                if parent == current:
+                    break
+                current = parent
+        return found
+
+    lock_fd = None
+    deadline = _ft.time() + 5
+    try:
+        _fo.makedirs(_fo.path.dirname(state_path), exist_ok=True)
+    except OSError:
+        pass
+    while lock_fd is None:
+        try:
+            lock_fd = _fo.open(lock_path, _fo.O_CREAT | _fo.O_EXCL | _fo.O_WRONLY)
+        except FileExistsError:
+            try:
+                if _ft.time() - _fo.path.getmtime(lock_path) > 30:
+                    _fo.remove(lock_path)
+                    continue
+            except OSError:
+                pass
+            if _ft.time() >= deadline:
+                break
+            _ft.sleep(0.05)
+        except OSError:
+            break
+    try:
+        state = load_state()
+        current = state.get(pin) if isinstance(state.get(pin), dict) else {}
+        duplicate = bool(
+            value
+            and str(current.get("date") or "") == today
+            and str(current.get("amount") or "") == value
+        )
+        if value and not duplicate:
+            state[pin] = {
+                "amount": value,
+                "date": today,
+                "updated": now.strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            save_state(state)
+        if duplicate:
+            print("今日已记录同一优惠券，跳过重复通知")
+            return
+
+        webhook = (_fo.environ.get("WECOM_WEBHOOK") or "").strip()
+        wanted = (_fo.environ.get("NOTIFY_CHANNEL_NAME") or "").strip()
+        remarks = {}
+        for path in db_paths():
+            if not _fo.path.isfile(path):
+                continue
+            try:
+                uri = "file:" + _fo.path.abspath(path).replace("\\", "/") + "?mode=ro"
+                conn = _fs.connect(uri, uri=True, timeout=2)
+            except _fs.Error:
+                continue
+            try:
+                try:
+                    if not webhook:
+                        cols = {row[1] for row in conn.execute('PRAGMA table_info("notify_channels")')}
+                        if {"id", "name", "type", "config", "enabled"}.issubset(cols):
+                            rows = conn.execute(
+                                'SELECT name, type, config, enabled FROM "notify_channels" ORDER BY id'
+                            ).fetchall()
+                            first = ""
+                            for name, kind, raw_config, enabled in rows:
+                                if not enabled or str(kind or "").strip() != "wecom":
+                                    continue
+                                try:
+                                    cfg = _fj.loads(str(raw_config or "{}"))
+                                except ValueError:
+                                    continue
+                                hook = str(cfg.get("webhook") or "").strip() if isinstance(cfg, dict) else ""
+                                if not hook:
+                                    continue
+                                label = str(name or "").strip()
+                                if wanted and wanted in label:
+                                    webhook = hook
+                                    break
+                                if not first:
+                                    first = hook
+                            if not webhook and first:
+                                webhook = first
+                except _fs.Error:
+                    pass
+                try:
+                    ecols = {row[1] for row in conn.execute('PRAGMA table_info("env_vars")')}
+                    if {"name", "value", "remarks"}.issubset(ecols):
+                        for raw_value, remark in conn.execute(
+                            'SELECT value, remarks FROM "env_vars" WHERE name = ?', ("JD_COOKIE",)
+                        ).fetchall():
+                            remark = str(remark or "").strip()
+                            if not remark:
+                                continue
+                            for raw_pin in _fr.findall(r"pt_pin=([^;&\s]+)", str(raw_value or "")):
+                                remarks[_funquote(raw_pin).strip()] = remark
+                except _fs.Error:
+                    pass
+            finally:
+                conn.close()
+            if webhook:
+                break
+
+        label = remarks.get(pin) or pin
+        lines = ["🌱 东东农场种植完成", f"账号：{label}"]
+        if value:
+            lines.append(f"🎟️ 收获 {value}元优惠券，请尽快使用")
+        else:
+            lines.append("🎟️ 优惠券已收获（未返回面额），请尽快使用")
+        if not webhook:
+            print("种植完成提醒未发送：没有启用的企业微信机器人渠道")
+            return
+        request = _fu.Request(
+            webhook,
+            data=_fj.dumps(
+                {"msgtype": "text", "text": {"content": "\n".join(lines)}},
+                ensure_ascii=False,
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with _fu.urlopen(request, timeout=15) as response:
+                text = response.read().decode("utf-8", "replace")
+            data = _fj.loads(text)
+            if isinstance(data, dict) and data.get("errcode") not in (0, None):
+                print(f"种植完成提醒发送失败：{data.get('errcode')} {data.get('errmsg', '')}")
+            else:
+                print("种植完成提醒已发送")
+        except Exception as exc:
+            print(f"种植完成提醒发送失败：{exc}")
+    finally:
+        if lock_fd is not None:
+            try:
+                _fo.close(lock_fd)
+            except OSError:
+                pass
+            try:
+                _fo.remove(lock_path)
+            except OSError:
+                pass
+'''
+
+FARM_NOTICE_OLD = (
+    '        value = str(result.get("prizeValue") or "").strip()\n'
+    '        if value:\n'
+    '            print(f"收获 {value}元优惠券：已完成")\n'
+    '            return\n'
+    '        print("收获 优惠券：已完成")\n'
+)
+FARM_NOTICE_NEW = (
+    '        value = str(result.get("prizeValue") or "").strip()\n'
+    '        if value:\n'
+    '            print(f"收获 {value}元优惠券：已完成")\n'
+    '        else:\n'
+    '            print("收获 优惠券：已完成")\n'
+    '        # __daidai_farm_done_call: 收获后通知并记录优惠券\n'
+    '        try:\n'
+    '            _farm_coupon_notice(self.cookie, value)\n'
+    '        except Exception as exc:\n'
+    '            print(f"种植完成提醒失败：{exc}")\n'
+)
+
 SIMPLE_PATCHES = {
     "author_tasks.py.bin": [
         {
@@ -593,6 +816,20 @@ SIMPLE_PATCHES = {
                    "    print(f\"仓库版本 {local} 低于 {remote}，请手动更新订阅；本次不自动拉库\", flush=True)\n"
                    "    return  # __daidai_no_auto_repo_pull\n"
                    "    script = _script_file()\n",
+        },
+    ],
+    "jd_mobileFarm.py.bin": [
+        {
+            "name": "farm-done-notice-helper",
+            "mark": "__daidai_farm_done_helper",
+            "old": "class FarmClient:\n",
+            "new": FARM_NOTICE_HELPER + "\nclass FarmClient:\n",
+        },
+        {
+            "name": "farm-done-notice-call",
+            "mark": "__daidai_farm_done_call",
+            "old": FARM_NOTICE_OLD,
+            "new": FARM_NOTICE_NEW,
         },
     ],
 }
