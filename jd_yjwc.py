@@ -9,6 +9,7 @@ new Env('一键完成');
 每个任务按顺序来：有豆任务先跑，跑完再跑其余任务；同一个任务今天没跑完的账号一起跑。
 同一个任务有多个账号没跑时，每个账号一个子进程并发启动，账号之间按间隔错开：
 第一个立即启动，之后每个等 JD_CONC_STAGGER_SECONDS 秒（默认 15 秒）。
+JD_CONC_EXCLUDE 里列出的脚本仍然要执行，但账号之间不并发，逐个顺序跑；每个账号仍是独立子进程，日志仍带 [pin#序号]。
 
 每个脚本跑之前，都看它自己的今天日志，也看一键完成自己的今天日志。
 青龙在 data/log，目录名是「仓库_脚本_任务编号」，也认任务表里的 log_path。
@@ -19,7 +20,7 @@ new Env('一键完成');
 任务名称里带「集电量」「捕鱼」「收益统计」或「豆子7天统计」的跳过。
 青龙任务 isDisabled 为 1，或呆呆任务 status 为 0，这条脚本不再跑。同一个脚本还有一条开着就照跑。
 面板里没有这条，或库读不到，仍按目录里的脚本跑。自己不再调用自己。
-面板任务标签里有「有豆」的脚本先跑，跑完有豆的再跑其余（无豆或没标签）的脚本；同一档内按脚本顺序。
+面板任务标签里有「有豆」的脚本先跑，跑完有豆的再跑其余（无豆或没标签）的脚本；同一档内按面板任务排序（list_order，读不到按脚本文件名）。
 放在同级目录（如 OkPatch）运行时，任务脚本从同级的 JDOOK 订阅目录读取和执行，也可用 JDOOK_DIR 指定。
 每次给账号拉起子进程前，都会重新从面板库读取这个账号当前启用的 CK，中途更新环境变量里的 CK 对后续任务立即生效；库里已没有该账号启用的 CK 时跳过该账号。
 逐账号输出行（子进程输出和本脚本的逐账号提示）都以 [<pin>#序号] 开头，序号按本轮启动时的账号顺序 1..N，面板实时日志会据此按 #序号 过滤；各任务日志文件里仍写原始无前缀输出。
@@ -92,6 +93,7 @@ _INDEXED = False
 _LOG_ROOTS: List[str] = []
 _PANEL_DISABLED: Dict[str, bool] = {}
 _PANEL_BEANS: Dict[str, bool] = {}
+_PANEL_ORDER: Dict[str, float] = {}
 _PIN_NUMBERS: Dict[str, int] = {}
 
 
@@ -330,6 +332,48 @@ def panel_has_beans(filename: str) -> bool:
             conn.close()
     _PANEL_BEANS[filename] = found
     return found
+
+
+def panel_order(filename: str) -> float:
+    """面板任务列表里的排序值。优先 list_order，其次 sort_order / id；多个任务取最前的。读不到排最后。"""
+    if filename in _PANEL_ORDER:
+        return _PANEL_ORDER[filename]
+    best = None
+    for path in _ql_db_candidates() + _daidai_db_candidates():
+        if not os.path.isfile(path):
+            continue
+        try:
+            conn = _sqlite_readonly(path)
+        except (OSError, ValueError):
+            continue
+        try:
+            tables = [row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+            for table in tables:
+                if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(table or "")):
+                    continue
+                columns = [row[1] for row in conn.execute(f'PRAGMA table_info("{table}")')]
+                lower = {str(name).lower(): name for name in columns}
+                if "command" not in lower:
+                    continue
+                order_col = lower.get("list_order") or lower.get("sort_order") or lower.get("id") or ""
+                if not order_col:
+                    continue
+                sql = f'SELECT "{lower["command"]}", "{order_col}" FROM "{table}"'
+                for command, order in conn.execute(sql):
+                    if not _command_matches(str(command or ""), filename):
+                        continue
+                    number = _cell_number(order)
+                    if number is None:
+                        continue
+                    if best is None or number < best:
+                        best = number
+        except Exception:
+            continue
+        finally:
+            conn.close()
+    value = best if best is not None else float("inf")
+    _PANEL_ORDER[filename] = value
+    return value
 
 
 def _task_ids(filename: str) -> List[Tuple[str, str]]:
@@ -662,6 +706,17 @@ def _stagger_seconds() -> float:
     return max(0.0, seconds)
 
 
+def _conc_excluded(filename: str) -> bool:
+    """JD_CONC_EXCLUDE 里列出的脚本账号不并发。认文件名和去掉 .py 的名字。"""
+    raw = os.environ.get("JD_CONC_EXCLUDE", "")
+    names = [item.strip() for item in re.split(r"[,\s]+", raw) if item.strip()]
+    if not names:
+        return False
+    script = os.path.basename(filename)
+    stem = os.path.splitext(script)[0]
+    return script in names or stem in names
+
+
 def _safe_filename(text: str) -> str:
     cleaned = re.sub(r"[^\w.-]", "_", str(text or ""))
     return cleaned or "account"
@@ -713,19 +768,24 @@ def run_task(
     log_dir: str,
     interval: float = 0.0,
 ) -> List[Tuple[str, int]]:
-    """一个任务按账号并发跑。每个账号一个子进程，按 pin 顺序每隔 interval 秒启动一个。"""
+    """一个任务按账号并发跑。每个账号一个子进程，按 pin 顺序每隔 interval 秒启动一个。
+
+    JD_CONC_EXCLUDE 里的脚本不并发：等上一个账号子进程结束再启动下一个。
+    """
     base_env = os.environ.copy()
     base_env["PYTHONUNBUFFERED"] = "1"
     base_env["JD_CONC_CHILD"] = "1"
+    sequential = _conc_excluded(filename)
     stamp = ""
     if log_dir:
         now = datetime.now(EARNINGS_TZ)
         stamp = now.strftime("%Y-%m-%d-%H-%M-%S-") + f"{int(now.microsecond / 1000):03d}"
     started = []
+    done = set()
     results = []
     try:
         for index, pin in enumerate(pins):
-            if index > 0 and interval > 0:
+            if not sequential and index > 0 and interval > 0:
                 time.sleep(interval)
             prefix = _pin_prefix(pin, index + 1)
             env = base_env.copy()
@@ -765,7 +825,16 @@ def run_task(
             )
             reader.start()
             started.append((pin, proc, handle, reader))
+            if sequential:
+                code = proc.wait()
+                reader.join()
+                if handle is not None:
+                    handle.close()
+                results.append((pin, code))
+                done.add(pin)
         for pin, proc, handle, reader in started:
+            if pin in done:
+                continue
             code = proc.wait()
             reader.join()
             if handle is not None:
@@ -803,7 +872,13 @@ def main() -> None:
             print(f"跳过 {name}：面板已禁用")
             continue
         runnable.append((filename, name))
-    runnable.sort(key=lambda item: 0 if panel_has_beans(item[0]) else 1)
+    runnable.sort(
+        key=lambda item: (
+            0 if panel_has_beans(item[0]) else 1,
+            panel_order(item[0]),
+            item[0],
+        )
+    )
     bean_count = sum(1 for filename, _ in runnable if panel_has_beans(filename))
     print(f"找到 {len(runnable)} 个任务（有豆 {bean_count} 个先跑，其余 {len(runnable) - bean_count} 个后跑），{len(pins)} 个账号")
     failed = 0
@@ -834,8 +909,11 @@ def main() -> None:
         print(f"\n======== 任务：{name} ========")
         started += len(pending)
         detail = f"{len(pending)} 个账号：{'、'.join(pending)}"
-        if len(pending) > 1 and interval > 0:
-            detail += f"，间隔 {interval:g} 秒并发启动"
+        if len(pending) > 1:
+            if _conc_excluded(filename):
+                detail += "，不并发、按顺序执行"
+            elif interval > 0:
+                detail += f"，间隔 {interval:g} 秒并发启动"
         print(f"{name}：开始执行，{detail}")
         results = run_task(filename, pending, ensure_log_dir(filename, folders), interval)
         for pin, code in results:
