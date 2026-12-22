@@ -410,6 +410,120 @@ CACHE_TO_ACTIVITY = {
     "plant_invite.json": "plant",
 }
 
+# 账号设备信息缓存：补丁更新时在原始坐标 1km 内随机抖动，避免长期上报完全相同的定位。
+# 基准单独存 cache/location_base.json（account_common.py 不会碰），不写在账号 json 里，
+# 因为脚本运行时 save_profile() 会用 to_dict() 重写账号 json，抹掉任何额外字段。
+# 首次以账号当前坐标为基准；以后始终基于基准抖动，不累加。重新抓包后同步新基准。
+ACCOUNT_CACHE_REL = os.path.join("cache", "accounts")
+LOCATION_BASE_REL = os.path.join("cache", "location_base.json")
+JITTER_RADIUS_KM = 1.0
+KM_PER_DEGREE_LAT = 111.0
+_COORD_TEXT = re.compile(r"^-?\d{1,3}\.\d+$")
+
+
+def _read_location_base(path):
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_location_base(path, data):
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        temporary = path + ".tmp"
+        with open(temporary, "w", encoding="utf-8", newline="\n") as handle:
+            json.dump(data, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+        os.replace(temporary, path)
+        return True
+    except OSError as exc:
+        log("SKIP 坐标基准保存失败: %s" % exc)
+        return False
+
+
+def jitter_account_locations(root, dry_run):
+    """每次补丁运行在基准坐标 1km 圆内随机取点，更新各账号经纬度；dry-run 只打印不写回。"""
+    import math
+    import random
+
+    folder = os.path.join(root, ACCOUNT_CACHE_REL)
+    if not os.path.isdir(folder):
+        log("SKIP 坐标抖动: 没有 %s" % folder)
+        return
+    base_path = os.path.join(root, LOCATION_BASE_REL)
+    base_data = _read_location_base(base_path)
+    changed = 0
+    base_changed = False
+    for filename in sorted(os.listdir(folder)):
+        if not filename.endswith(".json"):
+            continue
+        pin = filename[:-5]
+        path = os.path.join(folder, filename)
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        cur_lng = str(data.get("longitude") or "").strip()
+        cur_lat = str(data.get("latitude") or "").strip()
+        if not _COORD_TEXT.match(cur_lng) or not _COORD_TEXT.match(cur_lat):
+            continue
+        entry = base_data.get(pin)
+        if not isinstance(entry, dict):
+            entry = {}
+        base_lng = str(entry.get("longitude") or "").strip()
+        base_lat = str(entry.get("latitude") or "").strip()
+        last_lng = str(entry.get("last_longitude") or "").strip()
+        last_lat = str(entry.get("last_latitude") or "").strip()
+        # 首次记录，或当前坐标与上次写入的不同（说明重新抓包更新过）：刷新基准为当前坐标
+        if (not _COORD_TEXT.match(base_lng) or not _COORD_TEXT.match(base_lat)
+                or (last_lng and (cur_lng != last_lng or cur_lat != last_lat))):
+            base_lng, base_lat = cur_lng, cur_lat
+            entry["longitude"], entry["latitude"] = base_lng, base_lat
+            base_changed = True
+        try:
+            lng = float(base_lng)
+            lat = float(base_lat)
+        except ValueError:
+            continue
+        # 1km 圆内均匀取点，换算成经纬度偏移；经度按当前纬度折算
+        angle = random.random() * 2 * math.pi
+        radius = JITTER_RADIUS_KM * math.sqrt(random.random())
+        delta_lat = radius * math.cos(angle) / KM_PER_DEGREE_LAT
+        delta_lng = radius * math.sin(angle) / (KM_PER_DEGREE_LAT * max(0.01, math.cos(math.radians(lat))))
+        new_lng = "%.6f" % (lng + delta_lng)
+        new_lat = "%.6f" % (lat + delta_lat)
+        label = "%s: %s,%s -> %s,%s" % (filename, cur_lng, cur_lat, new_lng, new_lat)
+        if dry_run:
+            log("DRY  坐标抖动 " + label)
+            changed += 1
+            continue
+        data["longitude"] = new_lng
+        data["latitude"] = new_lat
+        try:
+            temporary = path + ".tmp"
+            with open(temporary, "w", encoding="utf-8", newline="\n") as handle:
+                json.dump(data, handle, ensure_ascii=False, indent=2)
+                handle.write("\n")
+            os.replace(temporary, path)
+        except OSError as exc:
+            log("SKIP 坐标抖动写回失败 %s: %s" % (filename, exc))
+            continue
+        entry["last_longitude"], entry["last_latitude"] = new_lng, new_lat
+        base_data[pin] = entry
+        base_changed = True
+        log("PATCH 坐标抖动 " + label)
+        changed += 1
+    if not dry_run and base_changed and _write_location_base(base_path, base_data):
+        log("OK 坐标基准已保存: %s" % os.path.basename(base_path))
+    log("OK 坐标抖动: %d 个账号%s" % (changed, " [dry-run]" if dry_run else ""))
+
+
 _LOG_PATH = None
 
 
@@ -1143,6 +1257,7 @@ def main():
 
     log("=== START dry_run=%s sub_dir=%s ===" % (dry_run, root))
     sync_invite_cache(root, config_path, dry_run)
+    jitter_account_locations(root, dry_run)
     sys.path.insert(0, root)
     from _aes import decrypt, encrypt
     from _key import KEY
