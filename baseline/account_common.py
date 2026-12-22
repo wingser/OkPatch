@@ -19,7 +19,7 @@ import time
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Type
-from urllib.parse import parse_qsl, quote, unquote
+from urllib.parse import parse_qsl, quote, unquote, urlparse
 
 import requests
 
@@ -74,6 +74,20 @@ REQUIRED_FIELDS = (
     ("client_version", "clientVersion"),
 )
 
+# 安卓新版原生请求经常不带明文 uuid，uuid / d_brand / osVersion 也常是密文。
+# 安卓账号不卡 uuid。机型、系统版本、品牌从同一份抓包的 UA 和 partner 补。
+ANDROID_REQUIRED_FIELDS = (
+    ("pt_key", "pt_key"),
+    ("pt_pin", "pt_pin"),
+    ("user_agent", "User-Agent"),
+    ("eid_token", "x-api-eid-token"),
+    ("d_brand", "d_brand"),
+    ("d_model", "d_model"),
+    ("os_version", "osVersion"),
+    ("build", "build"),
+    ("client_version", "clientVersion"),
+)
+
 # 只有部分脚本需要的字段：账号级不卡，由真正会发它的脚本在运行时校验。
 # 目前只有 wg-sdk-token（wegame / ttgjd / ap 活动 / yyy / 金融 / 捕鱼 这几条线发它）。
 CONDITIONAL_FIELDS = (
@@ -83,6 +97,9 @@ CONDITIONAL_FIELDS = (
 # build / clientVersion 在 UA 里都有，账号缓存缺这两项时就地解析，不让整条账号被判不完整。
 _BUILD_IN_UA = re.compile(r"appBuild/(\d{4,8})")
 _CLIENT_IN_UA = re.compile(r"jdapp;[^;]*;([^;]+);")
+# 安卓 jdapp UA 里的系统版本和机型，例如 Android 15; V2231A Build/...
+_ANDROID_OS_IN_UA = re.compile(r"Android (\d+(?:\.\d+)?)")
+_ANDROID_MODEL_IN_UA = re.compile(r"Android [\d.]+; ([^;]+?)(?: Build/|; wv|\))")
 
 _current: ContextVar[Optional["DeviceProfile"]] = ContextVar("jd_device_profile", default=None)
 
@@ -765,9 +782,34 @@ class DeviceProfile:
             matched = _CLIENT_IN_UA.match(self.user_agent or "")
             if matched:
                 self.client_version = matched.group(1)
+        self._fill_android_from_capture()
         # 只用于这次解析的提示，不写入账号缓存。
         self.raw_user_agent = ""
         self.cipher_fields: List[str] = []
+
+    def is_android(self) -> bool:
+        """UA 以 jdapp;android 开头的是安卓号。"""
+        return (self.user_agent or "").lower().startswith("jdapp;android")
+
+    def _fill_android_from_capture(self) -> None:
+        """安卓明文机型经常只出现在 UA 和 partner 里，缺了就从同一份抓包补上。"""
+        if not self.is_android():
+            return
+        ua = self.user_agent or ""
+        if not self.os_version:
+            matched = _ANDROID_OS_IN_UA.search(ua)
+            if matched:
+                self.os_version = matched.group(1)
+        if not self.d_model:
+            matched = _ANDROID_MODEL_IN_UA.search(ua)
+            if matched:
+                model = matched.group(1).strip()
+                if model and model.lower() != "wv":
+                    self.d_model = model
+        if not self.d_brand and self.partner and self.partner != "-1":
+            brand = _plain(self.partner, r"[A-Za-z0-9 ._-]{2,20}")
+            if brand:
+                self.d_brand = brand
 
     @property
     def cookie(self) -> str:
@@ -779,7 +821,8 @@ class DeviceProfile:
 
     def missing(self) -> List[str]:
         absent = []
-        for attr, label in REQUIRED_FIELDS:
+        required = ANDROID_REQUIRED_FIELDS if self.is_android() else REQUIRED_FIELDS
+        for attr, label in required:
             if not str(getattr(self, attr, "") or "").strip():
                 absent.append(label)
         return absent
@@ -1060,6 +1103,11 @@ def _form_values(request: dict) -> Dict[str, str]:
         name = str(item.get("name") or "")
         if name:
             found.setdefault(name, str(item.get("value") or ""))
+    # 有的 HAR 只把参数写在 URL 上，queryString 是空的。
+    query = urlparse(str(request.get("url") or "")).query
+    if query:
+        for key, value in parse_qsl(query, keep_blank_values=True):
+            found.setdefault(key, value)
     return found
 
 
@@ -1077,9 +1125,24 @@ def _json_union_id(request: dict) -> str:
     return _plain(str(data.get("unionId") or ""), r"o[A-Za-z0-9_-]{10,40}")
 
 
+def _merge_bucket(target: Dict[str, List[str]], source: Dict[str, List[str]]) -> None:
+    """把同一份抓包里另一路请求的设备字段并进来。登录票不从这里取。
+
+    带 pt_key 的请求已经有的字段不覆盖。H5 的 jdd03 优先于原生请求里的 jdd01。
+    """
+    for key, values in source.items():
+        if key == "pt_key" or not values:
+            continue
+        if target.get(key):
+            continue
+        target[key].extend(values)
+
+
 def profiles_from_har(har: dict) -> List[DeviceProfile]:
     grouped: Dict[str, Dict[str, List[str]]] = {}
     loose_union_ids: List[str] = []
+    # 安卓原生接口常用 wskey，没有 pt_key。一份抓包只有一个号时，这些设备字段补给这个号。
+    loose_device = _new_bucket()
     for entry in (har.get("log") or {}).get("entries") or []:
         request = entry.get("request") or {}
         union_id = _json_union_id(request)
@@ -1098,18 +1161,30 @@ def profiles_from_har(har: dict) -> List[DeviceProfile]:
                 referer = str(header.get("value") or "")
         pin_match = re.search(r"pt_pin=([^;\s]+)", cookie, flags=re.I)
         key_match = re.search(r"pt_key=([^;\s]+)", cookie, flags=re.I)
+        form = _form_values(request)
+        _fill_location(form, referer)
         if not pin_match or not key_match:
+            _absorb_request(loose_device, user_agent, form)
             continue
         pin = unquote(pin_match.group(1))
         bucket = grouped.setdefault(pin, _new_bucket())
         bucket["pt_key"].append(key_match.group(1))
-        form = _form_values(request)
-        _fill_location(form, referer)
         _absorb_request(bucket, user_agent, form)
     # 小程序抽奖请求不带 pt_pin。一份抓包里只有一个号时，正文里的 unionId 记到这个号上。
-    if len(grouped) == 1 and loose_union_ids:
-        next(iter(grouped.values()))["union_id"].extend(loose_union_ids)
-    return [_profile_from_bucket(pin, bucket) for pin, bucket in grouped.items()]
+    if len(grouped) == 1:
+        bucket = next(iter(grouped.values()))
+        if loose_union_ids:
+            bucket["union_id"].extend(loose_union_ids)
+        android_ua = any(ua.lower().startswith("jdapp;android") for ua in bucket["user_agent"])
+        if android_ua:
+            _merge_bucket(bucket, loose_device)
+    profiles = [_profile_from_bucket(pin, bucket) for pin, bucket in grouped.items()]
+    # 刷视频、小说赚钱的活动接口走原生 wskey。一份 HAR 只有一个号时，把这条会话记进 extra。
+    if len(profiles) == 1:
+        native = _native_session_from_har(har)
+        if native:
+            _attach_native(profiles[0], native)
+    return profiles
 
 
 def _new_bucket() -> Dict[str, List[str]]:
@@ -1199,6 +1274,85 @@ def _apply_notes(profile: DeviceProfile, *sources: DeviceProfile) -> DeviceProfi
     return profile
 
 
+_NATIVE_QUERY_KEYS = (
+    "clientVersion", "build", "client", "partner", "oaid", "sdkVersion", "lang", "harmonyOs",
+    "x_app_key", "networkType", "uts", "uemps", "ext", "avifSupport", "eid", "x-api-eid-token",
+    "xAPINqe", "xAPISysNqe", "xAPIDJPTransmittedData", "xAPIClientLanguage", "xAPINeoType",
+    "xAPIRegion", "xAPIClientMode", "xAPICurrency", "pv_sid", "ma_sid", "ef", "ep",
+)
+_NATIVE_HEADER_KEYS = (
+    "user-agent", "cookie", "jdgs", "j-e-c", "x-pp-aew", "x-rp-client",
+    "x-referer-package", "x-referer-page", "content-type", "charset",
+)
+_NATIVE_POST_KEYS = ("xAPIUserTags", "xAPIDlb", "xAPIDevice", "xAPILcs")
+_NATIVE_ACTIVITY_FIDS = (
+    "videoRedPacketHomePage_",
+    "videoHb_",
+    "videoHbGoldCoin_",
+    "videoHbCw_",
+    "zeldaLink",
+    "content_feedsStream",
+)
+
+
+def _header_map(request: dict) -> Dict[str, str]:
+    found: Dict[str, str] = {}
+    for header in request.get("headers") or []:
+        name = str(header.get("name") or "").lower()
+        if name:
+            found[name] = str(header.get("value") or "")
+    return found
+
+
+def _native_session_from_har(har: dict) -> Dict[str, str]:
+    """从 HAR 里最后一条带 wskey 的 okhttp 请求取出原生会话。优先用活动接口那条。"""
+    last: Dict[str, str] = {}
+    last_activity: Dict[str, str] = {}
+    for entry in (har.get("log") or {}).get("entries") or []:
+        request = entry.get("request") or {}
+        headers = _header_map(request)
+        cookie = headers.get("cookie") or ""
+        user_agent = headers.get("user-agent") or ""
+        if "wskey=" not in cookie.lower() or "okhttp" not in user_agent.lower():
+            continue
+        form = _form_values(request)
+        function_id = form.get("functionId") or ""
+        row = {
+            "cookie": cookie,
+            "user_agent": user_agent,
+            "function_id": function_id,
+        }
+        for key in _NATIVE_QUERY_KEYS:
+            if form.get(key):
+                row[key] = form[key]
+        for key in _NATIVE_HEADER_KEYS:
+            if headers.get(key):
+                row[key.replace("-", "_")] = headers[key]
+        for key in _NATIVE_POST_KEYS:
+            if form.get(key):
+                row[key] = form[key]
+        last = row
+        if any(function_id.startswith(prefix) or function_id == prefix for prefix in _NATIVE_ACTIVITY_FIDS):
+            last_activity = row
+    return last_activity or last
+
+
+def _attach_native(profile: DeviceProfile, native: Dict[str, str]) -> None:
+    extra: Dict[str, Any] = {}
+    raw = (profile.extra or "").strip()
+    if raw:
+        try:
+            loaded = json.loads(raw)
+        except ValueError:
+            loaded = None
+        if isinstance(loaded, dict):
+            extra = loaded
+        else:
+            extra["raw"] = raw
+    extra["native"] = native
+    profile.extra = json.dumps(extra, ensure_ascii=False, separators=(",", ":"))
+
+
 def _profile_from_bucket(pin: str, bucket: Dict[str, List[str]]) -> DeviceProfile:
     uuid = _most_common(bucket["uuid"]) or _most_common(bucket["openudid"])
     profile = DeviceProfile(
@@ -1243,6 +1397,8 @@ def _incomplete_message(pin: str, profile: DeviceProfile) -> str:
         missing = [item for item in missing if item not in cipher]
     if missing:
         lines.append(f"没有抓到：{'、'.join(missing)}。")
+    if profile.is_android() and missing:
+        lines.append("安卓号要有 jdapp UA、x-api-eid-token，以及明文机型和系统版本。uuid 可以没有。")
     return "\n".join(lines)
 
 
@@ -1455,6 +1611,10 @@ def _parse_curl(command: str) -> Optional[DeviceProfile]:
         headers["referer"] = loose_headers.get("referer", "")
     for key, item in loose_form.items():
         form.setdefault(key, item)
+    url_match = re.search(r"https?://[^\s'\"]+", command)
+    if url_match:
+        for key, item in parse_qsl(urlparse(url_match.group(0)).query, keep_blank_values=True):
+            form.setdefault(key, item)
     _fill_location(form, headers.get("referer", ""))
     pin_match = re.search(r"pt_pin=([^;\s]+)", cookie, flags=re.I)
     key_match = re.search(r"pt_key=([^;\s]+)", cookie, flags=re.I)
