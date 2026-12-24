@@ -7,9 +7,12 @@ new Env('一键完成');
 """
 按任务一轮一轮跑。名单每次从目录里读，不写死。
 每个任务按顺序来：有豆任务先跑，跑完再跑其余任务；同一个任务今天没跑完的账号一起跑。
+并发由 JD_CONC_ALL 控制，和普通脚本一致：JD_CONC_ALL=1（或 true/yes/on）时 fanout 并发，
 同一个任务有多个账号没跑时，每个账号一个子进程并发启动，账号之间按间隔错开：
 第一个立即启动，之后每个等 JD_CONC_STAGGER_SECONDS 秒（默认 15 秒）。
-JD_CONC_EXCLUDE 里列出的脚本仍然要执行，但账号之间不并发，逐个顺序跑；每个账号仍是独立子进程，日志仍带 [pin#序号]。
+JD_CONC_ALL 未开启（缺省或 0）时串行执行：每个账号等上一个子进程结束再启动下一个。
+并发开启时，JD_CONC_EXCLUDE 里列出的脚本仍然要执行，但账号之间不并发，逐个顺序跑；
+每个账号仍是独立子进程，日志仍带 [pin#序号]。
 
 每个脚本跑之前，都看它自己的今天日志，也看一键完成自己的今天日志。
 青龙在 data/log，目录名是「仓库_脚本_任务编号」，也认任务表里的 log_path。
@@ -19,6 +22,7 @@ JD_CONC_EXCLUDE 里列出的脚本仍然要执行，但账号之间不并发，�
 中途失效后重跑，已经顺利跑完的脚本仍会跳过。
 任务名称里带「集电量」「捕鱼」「收益统计」或「豆子7天统计」的跳过。
 青龙任务 isDisabled 为 1，或呆呆任务 status 为 0，这条脚本不再跑。同一个脚本还有一条开着就照跑。
+JD_RUN_DISABLED=1 时，面板禁用的脚本也会被执行；缺省不执行禁用脚本。
 面板里没有这条，或库读不到，仍按目录里的脚本跑。自己不再调用自己。
 面板任务标签里有「有豆」的脚本先跑，跑完有豆的再跑其余（无豆或没标签）的脚本；同一档内按面板任务排序（list_order，读不到按脚本文件名）。
 放在同级目录（如 OkPatch）运行时，任务脚本从同级的 JDOOK 订阅目录读取和执行，也可用 JDOOK_DIR 指定。
@@ -696,6 +700,21 @@ def ensure_log_dir(filename: str, folders: Sequence[str]) -> str:
     return ""
 
 
+def _env_flag(name: str) -> bool:
+    """开关变量。1/true/yes/on 算开，其余和空都算关，和普通脚本的 fanout 口径一致。"""
+    return (os.environ.get(name) or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _conc_enabled() -> bool:
+    """是否开启 fanout 并发。由 JD_CONC_ALL 控制，和普通脚本一致；缺省关闭即串行。"""
+    return _env_flag("JD_CONC_ALL")
+
+
+def _run_disabled() -> bool:
+    """是否连面板禁用的脚本也执行。缺省 False，JD_RUN_DISABLED=1 开启。"""
+    return _env_flag("JD_RUN_DISABLED")
+
+
 def _stagger_seconds() -> float:
     """同一任务多个账号并发启动时的间隔秒数，默认 15。"""
     raw = (os.environ.get("JD_CONC_STAGGER_SECONDS") or "15").strip()
@@ -768,14 +787,15 @@ def run_task(
     log_dir: str,
     interval: float = 0.0,
 ) -> List[Tuple[str, int]]:
-    """一个任务按账号并发跑。每个账号一个子进程，按 pin 顺序每隔 interval 秒启动一个。
+    """一个任务按账号跑。每个账号一个子进程，日志仍带 [pin#序号]。
 
-    JD_CONC_EXCLUDE 里的脚本不并发：等上一个账号子进程结束再启动下一个。
+    JD_CONC_ALL 未开启时串行：等上一个账号子进程结束再启动下一个。
+    JD_CONC_ALL 开启且不在 JD_CONC_EXCLUDE 里时并发：按 pin 顺序每隔 interval 秒启动一个。
     """
     base_env = os.environ.copy()
     base_env["PYTHONUNBUFFERED"] = "1"
     base_env["JD_CONC_CHILD"] = "1"
-    sequential = _conc_excluded(filename)
+    sequential = not _conc_enabled() or _conc_excluded(filename)
     stamp = ""
     if log_dir:
         now = datetime.now(EARNINGS_TZ)
@@ -852,6 +872,22 @@ def run_task(
 
 def main() -> None:
     notify()
+    conc = _conc_enabled()
+    interval = _stagger_seconds()
+    if conc:
+        mode = "fanout 并发"
+        mode_detail = f"JD_CONC_ALL 已开启，间隔 {interval:g} 秒错峰启动"
+        if (os.environ.get("JD_CONC_EXCLUDE") or "").strip():
+            mode_detail += "，JD_CONC_EXCLUDE 内脚本仍逐个顺序执行"
+    else:
+        mode = "串行执行"
+        mode_detail = "JD_CONC_ALL 未开启，等上一个账号子进程结束再启动下一个"
+    run_disabled = _run_disabled()
+    print("=" * 60)
+    print(f"[一键完成] 运行方式：{mode}（{mode_detail}）")
+    print(f"[一键完成] 禁用脚本：{'执行' if run_disabled else '跳过'}（JD_RUN_DISABLED"
+          f"{'=1，禁用脚本也会被调用' if run_disabled else ' 未开启，缺省不执行禁用脚本'}）")
+    print("=" * 60)
     tasks = script_tasks()
     if not tasks:
         print("没有找到任务")
@@ -868,9 +904,11 @@ def main() -> None:
         if any(word in name for word in SKIP_NAMES):
             print(f"跳过 {name}")
             continue
-        if panel_disabled(filename):
+        if panel_disabled(filename) and not run_disabled:
             print(f"跳过 {name}：面板已禁用")
             continue
+        if panel_disabled(filename) and run_disabled:
+            print(f"面板已禁用，但按 JD_RUN_DISABLED=1 仍执行：{name}")
         runnable.append((filename, name))
     runnable.sort(
         key=lambda item: (
@@ -910,7 +948,7 @@ def main() -> None:
         started += len(pending)
         detail = f"{len(pending)} 个账号：{'、'.join(pending)}"
         if len(pending) > 1:
-            if _conc_excluded(filename):
+            if not conc or _conc_excluded(filename):
                 detail += "，不并发、按顺序执行"
             elif interval > 0:
                 detail += f"，间隔 {interval:g} 秒并发启动"
