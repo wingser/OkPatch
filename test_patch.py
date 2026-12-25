@@ -410,6 +410,10 @@ def main():
           "__daidai_no_auto_repo_pull" in ensure_body
           and "请手动更新订阅；本次不自动拉库" in ensure_body
           and "_run_panel_pull(script)" not in ensure_body.split("__daidai_no_auto_repo_pull")[0])
+    check("2y5 作者服务器地址已置空（关闭全部上报）",
+          'AUTHOR_TASK_URL = ""  # __daidai_no_author_report' in author_src
+          and "http://121.40.210.90:8787/api/task" not in author_src
+          and "__daidai_no_author_report" in author_src)
     fan_cookies = ["pt_key=k1;pt_pin=p1;", "pt_key=k2;pt_pin=p2;", "pt_key=k3;pt_pin=p3;"]
     fan = entry_fanout_result(account_src, {}, fan_cookies)
     check("2z fanout 默认启动全部账号",

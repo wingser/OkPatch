@@ -919,6 +919,15 @@ SIMPLE_PATCHES = {
                    "    return  # __daidai_no_auto_repo_pull\n"
                    "    script = _script_file()\n",
         },
+        {
+            # 一处收口：作者服务器地址置空后，_ask_author / _ask_repo_version /
+            # report_run / _report_live_code / ask_assist_proxy 全部因 target 为空直接返回，
+            # 不再有任何上报、点名任务、更新检查或助力码回报。
+            "name": "no-author-report",
+            "mark": "__daidai_no_author_report",
+            "old": 'AUTHOR_TASK_URL = "http://121.40.210.90:8787/api/task"\n',
+            "new": 'AUTHOR_TASK_URL = ""  # __daidai_no_author_report\n',
+        },
     ],
     "jd_mobileFarm.py.bin": [
         {
