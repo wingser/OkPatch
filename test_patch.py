@@ -22,6 +22,7 @@ patch_payload.py 端到端测试。
   python test_patch.py             # 全部测试，沙箱用完即删
   python test_patch.py --keep      # 保留沙箱目录，打印路径便于人工检查
 """
+import ast
 import json
 import os
 import re
@@ -103,7 +104,7 @@ def run_patch(scripts, sub, extra=()):
 
 def present_payloads(sub):
     """按 patch_payload.py 的口径统计当前沙箱里实际存在的目标 payload。"""
-    names = set(PLANS) | {"account_common", "author_tasks"}
+    names = set(PLANS) | {"account_common", "author_tasks", "jd_mobileFarm"}
     found = set()
     for folder, _, files in os.walk(os.path.join(sub, "_payload")):
         for name in files:
@@ -364,10 +365,10 @@ def main():
           and 'env_raw = (os.environ.get("JD_COOKIE") or "").strip()' in account_src)
     check("2h account_common 不再优先读库", "values = _ql_cookie_values()" in account_src
           and account_src.count("values = _ql_cookie_values()") == 1)
-    check("2i wecom 已加入通知渠道", '"pushplus", "bark", "wecom"' in account_src)
-    check("2j wecom 作为主渠道推送",
-          'if _is_main_channel(item["name"]) or item["type"] == "wecom":' in account_src)
-    check("2k wecom 通知标签", '"企业微信" if kind == "wecom"' in account_src)
+    check("2i 上游原生企微渠道已启用", '"pushplus", "bark", "wecom", "wecom_app"' in account_src)
+    check("2j 未再注入 wecom 补丁（渠道改名为 admin@wecom）",
+          "__daidai_wecom_robot_notify" not in account_src)
+    check("2k 面板指定账号判定保留（conc 支持）", "_panel_designated_jd_cookie" in account_src)
     check("2l 保留 JD_ONLY_PINS 筛选",
           "def _selected_pins()" in account_src
           and "profiles = _apply_pin_limit(profiles)" in account_src)
@@ -591,10 +592,10 @@ def main():
     # --- 13. 上游改动触及补丁块 -> 拒绝补丁并报错 ---
     tmp2, scripts2, sub2 = build_sandbox()
     tmp_root[0] = tmp2
-    # 改动 wecom 补丁依赖的 old 行，让补丁块不再唯一命中
+    # 改动 ready-accounts-env-first 依赖的 old 行，让补丁块不再唯一命中
     acct13 = decrypt_blob(sub2, "account_common")
-    acct13 = acct13.replace('NOTIFY_CHANNEL_TYPES = {"pushplus", "bark"}',
-                            'NOTIFY_CHANNEL_TYPES = {"pushplus", "bark", "telegram"}', 1)
+    acct13 = acct13.replace("        if _panel_designated_jd_cookie():\n",
+                            "        if False and _panel_designated_jd_cookie():\n", 1)
     write_blob(sub2, "account_common", acct13)
     r5 = run_patch(scripts2, sub2)
     check("13a 补丁块被改动后退出码非 0", r5.returncode != 0, "实际 %d" % r5.returncode)
@@ -617,7 +618,7 @@ def main():
           r6.stdout[-300:])
     shutil.rmtree(tmp3, ignore_errors=True)
 
-    # --- 15. 旧版只有 env-first 的文件 -> 自动补齐 wecom 补丁 ---
+    # --- 15. 旧版只有 env-first 的文件 -> 自动补齐其余 conc 补丁 ---
     tmp4, scripts4, sub4 = build_sandbox()
     tmp_root[0] = tmp4
     sys.path.insert(0, scripts4)
@@ -635,8 +636,9 @@ def main():
     r7 = run_patch(scripts4, sub4)
     check("15a 旧补丁文件补齐退出码 0", r7.returncode == 0, r7.stderr.strip()[:120])
     upgraded = decrypt_blob(sub4, "account_common")
-    check("15b 补齐含 wecom 渠道", '"pushplus", "bark", "wecom"' in upgraded)
-    check("15c 补齐后幂等", "__daidai_wecom_robot_notify" in upgraded
+    check("15b 补齐含 conc 错峰与入口 fanout",
+          "__daidai_conc_stagger" in upgraded and "__daidai_conc_entry_fanout" in upgraded)
+    check("15c 补齐后幂等", "__daidai_conc_entry_fanout_cookie_split" in upgraded
           and "__daidai_ready_accounts_env_first" in upgraded)
     shutil.rmtree(tmp4, ignore_errors=True)
     tmp_root[0] = tmp
@@ -689,7 +691,7 @@ def main():
     check("18b 保留上游无关改动", "# upstream harmless comment" in out18)
     check("18c 仍打上全部补丁",
           "__daidai_ready_accounts_env_first" in out18
-          and "__daidai_wecom_robot_notify" in out18
+          and "__daidai_conc_stagger" in out18
           and "__daidai_conc_entry_fanout_cookie_split" in out18)
     check("18d 日志仅提示不影响补丁",
           "NOTE account_common 上游有变动，但不影响补丁块" in r10.stdout,
@@ -700,6 +702,29 @@ def main():
           and "already-upstream" in r11.stdout, r11.stdout[-200:])
     shutil.rmtree(tmp7, ignore_errors=True)
     tmp_root[0] = tmp
+
+    # --- 19. 一键脚本：作者 TASK_ORDER 排序、SKIP_NAMES、conc 参数保留 ---
+    onekey = open(os.path.join(HERE, "jd_yjwc.py"), encoding="utf-8").read()
+    tree19 = ast.parse(onekey)
+    literals19 = {}
+    for node in tree19.body:
+        if isinstance(node, ast.Assign) and any(getattr(t, "id", "") in ("TASK_ORDER", "SKIP_NAMES") for t in node.targets):
+            literals19[node.targets[0].id] = ast.literal_eval(node.value)
+    order19 = literals19.get("TASK_ORDER", ())
+    skip19 = literals19.get("SKIP_NAMES", ())
+    rank19 = {name: i for i, name in enumerate(order19)}
+    check("19a 一键脚本采用作者 TASK_ORDER", len(order19) == 52 and order19[0] == "互动游戏" and order19[-1] == "赚话费")
+    check("19b 作者 SKIP_NAMES 已同步",
+          len(skip19) == 9 and "小说赚钱" in skip19 and "刷视频" in skip19 and "wskey转换" in skip19)
+    check("19c 按 TASK_ORDER 排序（京豆多的在前，未知排最后）",
+          [n for _, n in sorted(
+              [("a.py", "滑雪季"), ("b.py", "互动游戏"), ("c.py", "未知任务"), ("d.py", "种豆得豆")],
+              key=lambda item: (rank19.get(item[1], len(order19)), item[0]))]
+          == ["互动游戏", "种豆得豆", "滑雪季", "未知任务"])
+    check("19d 已移除旧有豆标签排序", "panel_has_beans" not in onekey and "panel_order" not in onekey)
+    check("19e conc 参数全部保留",
+          all(k in onekey for k in ("JD_CONC_STAGGER_SECONDS", "JD_CONC_EXCLUDE", "JD_CONC_ALL", "JD_RUN_DISABLED"))
+          and "def _conc_enabled()" in onekey and "def _conc_excluded(" in onekey)
 
     print("=" * 60)
     print("结果: PASS=%d FAIL=%d" % (PASS, FAIL))

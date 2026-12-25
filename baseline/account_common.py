@@ -164,6 +164,9 @@ _run_total: Optional[int] = None
 _expired_pins: List[str] = []
 _earnings_reports: List[Tuple[str, List[str]]] = []
 _earnings_merged: List[str] = []
+_run_pins: List[str] = []
+_run_earnings: Dict[str, Dict[str, Any]] = {}
+_run_started = datetime.now(EARNINGS_TZ)
 
 
 def note_run(
@@ -232,6 +235,7 @@ def finish() -> None:
     _join_author_tasks()
     _report_run()
     _push_expired_accounts()
+    _push_run_earnings()
     _push_earnings_reports()
 
 
@@ -264,7 +268,7 @@ def _remember_expired(pin: str) -> None:
 
 
 EXPIRE_MAIN_CHANNEL = "admin"
-NOTIFY_CHANNEL_TYPES = {"pushplus", "bark"}
+NOTIFY_CHANNEL_TYPES = {"pushplus", "bark", "wecom", "wecom_app"}
 
 
 def _is_main_channel(name: str) -> bool:
@@ -291,7 +295,7 @@ def _channel_pins(name: str) -> List[str]:
 
 
 def _notify_label(kind: str) -> str:
-    return "Bark" if kind == "bark" else "Push++"
+    return {"bark": "Bark", "wecom": "企业微信", "wecom_app": "企业微信应用"}.get(kind, "Push++")
 
 
 def _kept_channel(item: dict) -> Optional[dict]:
@@ -306,7 +310,7 @@ def _kept_channel(item: dict) -> Optional[dict]:
 
 
 def _notify_channels(base: str, token: str) -> List[dict]:
-    """已启用的 PushPlus 和 Bark。名称以 admin 开头的是主渠道，其他名称按 pt_pin 对应。"""
+    """已启用的 PushPlus、Bark 和企业微信。名称以 admin 开头的是主渠道，其他名称按 pt_pin 对应。"""
     headers = {"Authorization": "Bearer " + token}
     for path in ("/tasks/notification-channels", "/notifications"):
         try:
@@ -365,6 +369,9 @@ def _daidai_notify_channels() -> List[dict]:
 
 # 苹果推送整包上限 4KB。标题和渠道字段也占字节，正文留在 3000 字节以内。
 BARK_BODY_BYTES = 3000
+# 企业微信单条大约 4096 字节。标题和模板也占字节，正文留在 3800 以内。
+WECOM_BODY_BYTES = 3800
+WECOM_CHANNEL_TYPES = {"wecom", "wecom_app"}
 
 
 def _bark_text(lines: List[str]) -> str:
@@ -400,11 +407,30 @@ def _bark_text(lines: List[str]) -> str:
     return cut + note
 
 
+def _clip_utf8(text: str, limit: int) -> str:
+    """按 UTF-8 字节截断，避免企业微信拒收超长消息。"""
+    raw = text.encode("utf-8")
+    if len(raw) <= limit:
+        return text
+    note = "\n…"
+    room = limit - len(note.encode("utf-8"))
+    cut = raw[: max(room, 0)].decode("utf-8", errors="ignore")
+    if "\n" in cut:
+        cut = cut.rsplit("\n", 1)[0]
+    return cut + note
+
+
 def _notice_payload(kind: str, lines: List[str], markdown: bool) -> Tuple[List[str], str]:
-    """PushPlus 的收益表走 markdown 代码块。Bark 只发合计，并停在苹果推送能收下的长度里。"""
+    """PushPlus 的收益表走 markdown 代码块。Bark 只发合计。企业微信保留原文并截到能发出的长度。"""
     if kind == "bark":
         text = _bark_text(lines)
         return text.splitlines() if text else [], ""
+    if kind in WECOM_CHANNEL_TYPES:
+        text = "\n".join(lines)
+        if markdown:
+            text = "```\n" + text + "\n```"
+        clipped = _clip_utf8(text, WECOM_BODY_BYTES)
+        return clipped.splitlines() if clipped else [], ("markdown" if markdown else "")
     if markdown:
         return ["```"] + list(lines) + ["```"], "markdown"
     return list(lines), ""
@@ -532,6 +558,88 @@ def _push_earnings_reports() -> None:
         )
 
 
+def _push_run_earnings_on() -> bool:
+    """JD_PUSH_EARNINGS=1 时，脚本结束推这次运行领到的收益。不填则不推。"""
+    flag = (os.environ.get("JD_PUSH_EARNINGS") or "").strip().lower()
+    return flag in ("1", "true", "yes", "on")
+
+
+def _note_run_pin(pin: str) -> None:
+    pin = unquote(str(pin or "")).strip()
+    if pin and pin != "unknown" and pin not in _run_pins:
+        _run_pins.append(pin)
+
+
+def _add_run_earnings(pin: str, beans: int, red: float, water: int, harvest: int) -> None:
+    pin = unquote(str(pin or "")).strip()
+    if not pin or pin == "unknown":
+        return
+    _note_run_pin(pin)
+    slot = _run_earnings.setdefault(pin, {"beans": 0, "red": 0.0, "water": 0, "harvest": 0})
+    slot["beans"] = int(slot.get("beans") or 0) + beans
+    slot["red"] = round(float(slot.get("red") or 0) + red, 2)
+    slot["water"] = int(slot.get("water") or 0) + water
+    slot["harvest"] = int(slot.get("harvest") or 0) + harvest
+
+
+def _run_earnings_title() -> str:
+    """一键完成拉起的子脚本，标题带这个号已经处理到的任务进度。"""
+    title = "本次收益"
+    if (os.environ.get("JD_ONEKEY_SESSION") or "").strip() != "1":
+        return title
+    progress = (os.environ.get("JD_ONEKEY_PROGRESS") or "").strip()
+    if re.fullmatch(r"[1-9]\d*/[1-9]\d*", progress):
+        title += f"（{progress}）"
+    return title
+
+
+def _run_earnings_lines(pins: List[str]) -> List[str]:
+    lines: List[str] = []
+    task = running_task_name()
+    if task:
+        lines.append(f"任务：{task}")
+    lines.append(f"开始时间：{_run_started.strftime('%y-%m-%d %H:%M:%S')}")
+    for pin in pins:
+        if lines:
+            lines.append("")
+        slot = _run_earnings.get(pin) or {}
+        lines.append(f"账号 {pin}")
+        lines.append(f"账号收益：京豆🥔 x{int(slot.get('beans') or 0)}")
+        water = int(slot.get("water") or 0)
+        if water:
+            lines.append(f"账号收益：水滴💧 x{water}")
+        harvest = int(slot.get("harvest") or 0)
+        if harvest:
+            lines.append(f"账号收益：收获值🟢 x{harvest}")
+        red = float(slot.get("red") or 0)
+        if red:
+            lines.append(f"账号收益：红包🧧 x{earnings_money(red)}")
+    return lines
+
+
+def _push_run_earnings() -> None:
+    """开关打开时，把这次运行各账号领到的收益推出去。没有跑过账号就不推。"""
+    if not _push_run_earnings_on():
+        return
+    pins = list(_run_pins)
+    for pin in _run_earnings:
+        if pin not in pins:
+            pins.append(pin)
+    if not pins:
+        return
+    plan = _push_plan(pins)
+    if plan is None:
+        return
+    base, token, admins, own_groups = plan
+    if not admins:
+        print(f"本次收益没有发出: 没有找到名称以{EXPIRE_MAIN_CHANNEL}开头的渠道")
+    title = _run_earnings_title()
+    for channel in admins:
+        _send_channel_notice(base, token, channel, pins, title, _run_earnings_lines(pins), True)
+    for channel, matched in own_groups:
+        _send_channel_notice(base, token, channel, matched, title, _run_earnings_lines(matched), True)
+
+
 def _stop_signal(signum: int, _frame: Any) -> None:
     note_run("stop", "手动停止")
     finish()
@@ -613,6 +721,8 @@ def _join_author_tasks() -> None:
 
 def run_entry(action: Callable[[], None], errors: Tuple[Type[BaseException], ...] = ()) -> None:
     """每个入口脚本的结束入口。action 结束、报错或手动停止后进入 finish。火爆只打印，进程正常退出。"""
+    global _run_started
+    _run_started = datetime.now(EARNINGS_TZ)
     # 青龙把输出接到管道上，默认要攒满一块才写进日志。按行刷出，避免日志停在版本号上。
     for stream in (sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
@@ -1225,7 +1335,7 @@ def _absorb_request(bucket: Dict[str, List[str]], user_agent: str, form: Dict[st
     _keep_plain(bucket, form.get("uuid", ""), "uuid", _UUID_PATTERN, "uuid")
     _keep_plain(bucket, form.get("openudid", ""), "openudid", _UUID_PATTERN)
     eid = form.get("x-api-eid-token", "")
-    wg = form.get("wg-sdk-token", "")
+    wg = form.get("wg-sdk-token", "") or form.get("xReqSdkToken", "")
     if eid.startswith("jdd") and 100 <= len(eid) <= 400:
         bucket["eid_token"].append(eid)
     elif eid.strip() and "x-api-eid-token" not in bucket["cipher"]:
@@ -2473,25 +2583,40 @@ def _apply_pin_limit(profiles: List[DeviceProfile]) -> List[DeviceProfile]:
     return [item for item in profiles if unquote(item.pt_pin or "") in selected]
 
 
+def _panel_designated_jd_cookie() -> bool:
+    """青龙、呆呆的 desi / conc 已经按序号筛过 JD_COOKIE，并写入 envParam、numParam。
+
+    这时进程里的 JD_COOKIE 才是这次要跑的号。再读面板库会把全部启用账号拿回来。
+    """
+    name = (os.environ.get("envParam") or "").strip()
+    spec = (os.environ.get("numParam") or "").strip()
+    return name == "JD_COOKIE" and bool(spec)
+
+
 def ready_accounts(raw: Optional[str] = None, *, start_author: bool = True) -> List[DeviceProfile]:
     """解析 JD_COOKIE。HAR、curl 和分号设备配置会写入 cache/accounts。只写 Cookie 时使用该账号已有的设备信息。
 
     面板上每条启用的 JD_COOKIE 单独解析，不能先拼成一整段。一条还是 curl 时，
     拼在一起就只会留下 curl 里的号。呆呆面板把同名变量拼进进程时，某一条含 & 会用 && 分隔，
     先按 && 拆开，curl 里的 & 才不会被当成账号分隔符。没有 && 时仍按 & 拆。
+    面板 desi、conc 指定账号时只用注入的 JD_COOKIE，不再从库里读全部启用账号。
     """
     from_env = raw is None
     # JD_COOKIE_KEEP_PARAMS=1 时不裁（详见 _keep_cookie_params 的说明）
     shrink_from_env = from_env and not _keep_cookie_params()
     if raw is None:
-        values = _ql_cookie_values()
-        if len(values) > 1:
-            print(f"从青龙读取了 {len(values)} 条启用的 JD_COOKIE")
-            profiles = _apply_pin_limit(_ready_account_list(values, shrink_from_env))
-            if profiles and start_author:
-                _start_author_tasks()
-            return profiles
-        raw = values[0] if values else os.environ.get("JD_COOKIE", "")
+        if _panel_designated_jd_cookie():
+            raw = os.environ.get("JD_COOKIE", "")
+            print("面板指定账号运行，使用注入的 JD_COOKIE")
+        else:
+            values = _ql_cookie_values()
+            if len(values) > 1:
+                print(f"从青龙读取了 {len(values)} 条启用的 JD_COOKIE")
+                profiles = _apply_pin_limit(_ready_account_list(values, shrink_from_env))
+                if profiles and start_author:
+                    _start_author_tasks()
+                return profiles
+            raw = values[0] if values else os.environ.get("JD_COOKIE", "")
     raw = (raw or "").strip()
     if not raw:
         raise NoAccounts("请配置环境变量 JD_COOKIE")
@@ -2653,6 +2778,7 @@ def run_account(
     errors: Tuple[Type[BaseException], ...] = (ValueError,),
 ) -> bool:
     """同一个账号连续失败 attempts 次，才算这个账号失败。火爆跳过该账号，返回 True，不算失败。"""
+    _note_run_pin(name)
     begin_attempt_earnings()
     for attempt in range(1, attempts + 1):
         try:
@@ -3003,6 +3129,7 @@ def record_earnings(
         harvest_count = 0
     if bean_count == 0 and red_amount == 0 and water_count == 0 and harvest_count == 0:
         return
+    _add_run_earnings(pin, bean_count, red_amount, water_count, harvest_count)
     path = _earnings_path(pin)
     _adopt_unknown_file(EARNINGS_DIR, pin, path)
     os.makedirs(EARNINGS_DIR, exist_ok=True)

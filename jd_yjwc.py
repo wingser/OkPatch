@@ -2,11 +2,12 @@
 '''
 new Env('一键完成');
 1 1 1 1 1 1 jd_yjwc.py
-版本：20261201
+版本：20261224
 '''
 """
 按任务一轮一轮跑。名单每次从目录里读，不写死。
-每个任务按顺序来：有豆任务先跑，跑完再跑其余任务；同一个任务今天没跑完的账号一起跑。
+任务顺序按作者 TASK_ORDER（京豆多的在前，按最近三天合计）；没列进来的排在后面，再按文件名。
+同一个任务今天没跑完的账号一起跑。
 并发由 JD_CONC_ALL 控制，和普通脚本一致：JD_CONC_ALL=1（或 true/yes/on）时 fanout 并发，
 同一个任务有多个账号没跑时，每个账号一个子进程并发启动，账号之间按间隔错开：
 第一个立即启动，之后每个等 JD_CONC_STAGGER_SECONDS 秒（默认 15 秒）。
@@ -20,11 +21,11 @@ JD_CONC_ALL 未开启（缺省或 0）时串行执行：每个账号等上一个
 今天的每一份日志都看，不只看最新一份。早先跑完、后来又失败的，仍算完成。
 今天的日志里有这个号的「账号 处理完毕」才算顺利跑完。脚本日志和一键完成日志只要有一边写了，就不再跑。
 中途失效后重跑，已经顺利跑完的脚本仍会跳过。
-任务名称里带「集电量」「捕鱼」「收益统计」或「豆子7天统计」的跳过。
+任务名称里带「集电量」「捕鱼」「收益统计」「豆子7天统计」「小说赚钱」「刷视频」「网页签到中心」「自动评价」或「wskey转换」的跳过。
 青龙任务 isDisabled 为 1，或呆呆任务 status 为 0，这条脚本不再跑。同一个脚本还有一条开着就照跑。
 JD_RUN_DISABLED=1 时，面板禁用的脚本也会被执行；缺省不执行禁用脚本。
 面板里没有这条，或库读不到，仍按目录里的脚本跑。自己不再调用自己。
-面板任务标签里有「有豆」的脚本先跑，跑完有豆的再跑其余（无豆或没标签）的脚本；同一档内按面板任务排序（list_order，读不到按脚本文件名）。
+任务顺序按作者 TASK_ORDER（京豆多的在前，按最近三天合计），没列进来的排在后面按文件名。
 放在同级目录（如 OkPatch）运行时，任务脚本从同级的 JDOOK 订阅目录读取和执行，也可用 JDOOK_DIR 指定。
 每次给账号拉起子进程前，都会重新从面板库读取这个账号当前启用的 CK，中途更新环境变量里的 CK 对后续任务立即生效；库里已没有该账号启用的 CK 时跳过该账号。
 逐账号输出行（子进程输出和本脚本的逐账号提示）都以 [<pin>#序号] 开头，序号按本轮启动时的账号顺序 1..N，面板实时日志会据此按 #序号 过滤；各任务日志文件里仍写原始无前缀输出。
@@ -86,7 +87,63 @@ from account_common import (  # noqa: E402
 )
 
 ENV_NAME = re.compile(r"""new Env\(\s*['"](.+?)['"]\s*\)""")
-SKIP_NAMES = ("集电量", "捕鱼", "收益统计", "豆子7天统计")
+SKIP_NAMES = ("集电量", "捕鱼", "收益统计", "豆子7天统计", "小说赚钱", "刷视频", "网页签到中心", "自动评价", "wskey转换")
+# 一键完成按这个顺序跑。京豆多的在前，按最近三天合计；合计相同再看最近一天。
+# 没列进来的排在后面，再按脚本文件名。
+TASK_ORDER = (
+    "互动游戏",
+    "金融赚京豆",
+    "京东特价",
+    "排行榜做任务",
+    "看病买药",
+    "手机圈",
+    "砸金蛋",
+    "种豆得豆",
+    "手机馆",
+    "京东服务",
+    "国家补贴",
+    "京东惊喜",
+    "拍拍二手自营",
+    "零散小豆",
+    "京东校园",
+    "领券中心",
+    "金融领豆",
+    "交易指数",
+    "外卖抢金券",
+    "家居馆",
+    "权益中心领豆",
+    "能源工坊",
+    "圈子签到",
+    "JOY游记",
+    "京东秒杀",
+    "AI装备",
+    "服装美饰",
+    "快递小哥",
+    "月黑风高",
+    "天天挂京豆",
+    "京豆拍卖",
+    "天天领惊喜",
+    "守护豆田",
+    "全球购",
+    "天天试好运",
+    "新奇盲盒",
+    "超级明星",
+    "京东特价农场",
+    "东东农场",
+    "东东农场转盘",
+    "京东图书",
+    "好礼许愿机",
+    "家电赚金币",
+    "抽奖赢好礼",
+    "测评乐园",
+    "滑雪季",
+    "礼享派抽奖",
+    "直播抽奖",
+    "流感季守护",
+    "刮京豆助力",
+    "试用免费申领",
+    "赚话费",
+)
 TASK_BANNER = re.compile(r"(?m)^(?:\[[^\[\]\s#]+#\d+\] )?任务：(.+?)\s*$")
 DONE_LINE = re.compile(r"账号\s+(\S+)\s+处理完毕")
 ACCOUNT_LINE = re.compile(r"账号\d+/\d+：(\S+)")
@@ -96,8 +153,6 @@ _TASK_IDS: Dict[str, List[Tuple[str, str]]] = {}
 _INDEXED = False
 _LOG_ROOTS: List[str] = []
 _PANEL_DISABLED: Dict[str, bool] = {}
-_PANEL_BEANS: Dict[str, bool] = {}
-_PANEL_ORDER: Dict[str, float] = {}
 _PIN_NUMBERS: Dict[str, int] = {}
 
 
@@ -295,89 +350,6 @@ def panel_disabled(filename: str) -> bool:
     result = matched and not enabled
     _PANEL_DISABLED[filename] = result
     return result
-
-
-def panel_has_beans(filename: str) -> bool:
-    """面板任务标签里有「有豆」的算有豆。同时有两个标签的也算有豆，读不到算没有。"""
-    if filename in _PANEL_BEANS:
-        return _PANEL_BEANS[filename]
-    found = False
-    for path in _ql_db_candidates() + _daidai_db_candidates():
-        if found:
-            break
-        if not os.path.isfile(path):
-            continue
-        try:
-            conn = _sqlite_readonly(path)
-        except (OSError, ValueError):
-            continue
-        try:
-            tables = [row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")]
-            for table in tables:
-                if found:
-                    break
-                if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(table or "")):
-                    continue
-                columns = [row[1] for row in conn.execute(f'PRAGMA table_info("{table}")')]
-                lower = {str(name).lower(): name for name in columns}
-                if "command" not in lower or "labels" not in lower:
-                    continue
-                sql = f'SELECT "{lower["command"]}", "{lower["labels"]}" FROM "{table}"'
-                for command, labels in conn.execute(sql):
-                    if not _command_matches(str(command or ""), filename):
-                        continue
-                    # 呆呆的 labels 是逗号分隔文本，青龙/其它面板可能是 JSON 数组，按「有豆」子串都能认。
-                    if "有豆" in str(labels or ""):
-                        found = True
-                        break
-        except Exception:
-            continue
-        finally:
-            conn.close()
-    _PANEL_BEANS[filename] = found
-    return found
-
-
-def panel_order(filename: str) -> float:
-    """面板任务列表里的排序值。优先 list_order，其次 sort_order / id；多个任务取最前的。读不到排最后。"""
-    if filename in _PANEL_ORDER:
-        return _PANEL_ORDER[filename]
-    best = None
-    for path in _ql_db_candidates() + _daidai_db_candidates():
-        if not os.path.isfile(path):
-            continue
-        try:
-            conn = _sqlite_readonly(path)
-        except (OSError, ValueError):
-            continue
-        try:
-            tables = [row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")]
-            for table in tables:
-                if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(table or "")):
-                    continue
-                columns = [row[1] for row in conn.execute(f'PRAGMA table_info("{table}")')]
-                lower = {str(name).lower(): name for name in columns}
-                if "command" not in lower:
-                    continue
-                order_col = lower.get("list_order") or lower.get("sort_order") or lower.get("id") or ""
-                if not order_col:
-                    continue
-                sql = f'SELECT "{lower["command"]}", "{order_col}" FROM "{table}"'
-                for command, order in conn.execute(sql):
-                    if not _command_matches(str(command or ""), filename):
-                        continue
-                    number = _cell_number(order)
-                    if number is None:
-                        continue
-                    if best is None or number < best:
-                        best = number
-        except Exception:
-            continue
-        finally:
-            conn.close()
-    value = best if best is not None else float("inf")
-    _PANEL_ORDER[filename] = value
-    return value
 
 
 def _task_ids(filename: str) -> List[Tuple[str, str]]:
@@ -910,15 +882,9 @@ def main() -> None:
         if panel_disabled(filename) and run_disabled:
             print(f"面板已禁用，但按 JD_RUN_DISABLED=1 仍执行：{name}")
         runnable.append((filename, name))
-    runnable.sort(
-        key=lambda item: (
-            0 if panel_has_beans(item[0]) else 1,
-            panel_order(item[0]),
-            item[0],
-        )
-    )
-    bean_count = sum(1 for filename, _ in runnable if panel_has_beans(filename))
-    print(f"找到 {len(runnable)} 个任务（有豆 {bean_count} 个先跑，其余 {len(runnable) - bean_count} 个后跑），{len(pins)} 个账号")
+    rank = {name: index for index, name in enumerate(TASK_ORDER)}
+    runnable.sort(key=lambda item: (rank.get(item[1], len(TASK_ORDER)), item[0]))
+    print(f"找到 {len(runnable)} 个任务（按作者 TASK_ORDER 京豆收益从多到少），{len(pins)} 个账号")
     failed = 0
     started = 0
     interval = _stagger_seconds()

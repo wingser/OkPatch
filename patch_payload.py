@@ -61,24 +61,30 @@ ACCOUNT_PATCHES = [
     # JD_COOKIE_KEEP_PARAMS=1 时不裁（详见 _keep_cookie_params 的说明）
     shrink_from_env = from_env and not _keep_cookie_params()
     if raw is None:
-        values = _ql_cookie_values()
-        if len(values) > 1:
-            print(f"从青龙读取了 {len(values)} 条启用的 JD_COOKIE")
-            profiles = _apply_pin_limit(_ready_account_list(values, shrink_from_env))
-            if profiles and start_author:
-                _start_author_tasks()
-            return profiles
-        raw = values[0] if values else os.environ.get("JD_COOKIE", "")
+        if _panel_designated_jd_cookie():
+            raw = os.environ.get("JD_COOKIE", "")
+            print("面板指定账号运行，使用注入的 JD_COOKIE")
+        else:
+            values = _ql_cookie_values()
+            if len(values) > 1:
+                print(f"从青龙读取了 {len(values)} 条启用的 JD_COOKIE")
+                profiles = _apply_pin_limit(_ready_account_list(values, shrink_from_env))
+                if profiles and start_author:
+                    _start_author_tasks()
+                return profiles
+            raw = values[0] if values else os.environ.get("JD_COOKIE", "")
 ''',
             '''    # __daidai_ready_accounts_env_first: 按账号并发时每个进程只注入自己那个账号，
     # 必须优先用环境变量；直接读库会让所有进程都从第一个账号开始跑。
     from_env = raw is None
     # JD_COOKIE_KEEP_PARAMS=1 时不裁（详见 _keep_cookie_params 的说明）
     shrink_from_env = from_env and not _keep_cookie_params()
+    env_raw = (os.environ.get("JD_COOKIE") or "").strip()
     if raw is None:
-        env_raw = (os.environ.get("JD_COOKIE") or "").strip()
         if env_raw:
             raw = env_raw
+            if _panel_designated_jd_cookie():
+                print("面板指定账号运行，使用注入的 JD_COOKIE")
         else:
             values = _ql_cookie_values()
             if len(values) > 1:
@@ -92,35 +98,15 @@ ACCOUNT_PATCHES = [
         )],
     },
     {
-        "name": "wecom-robot-notify",
-        "mark": "__daidai_wecom_robot_notify",
-        "blocks": [
-            ('NOTIFY_CHANNEL_TYPES = {"pushplus", "bark"}',
-             'NOTIFY_CHANNEL_TYPES = {"pushplus", "bark", "wecom"}  # __daidai_wecom_robot_notify'),
-            ('    return "Bark" if kind == "bark" else "Push++"',
-             '    return "Bark" if kind == "bark" else ("企业微信" if kind == "wecom" else "Push++")'),
-            ('        if _is_main_channel(item["name"]):',
-             '        if _is_main_channel(item["name"]) or item["type"] == "wecom":'),
-        ],
-    },
-    {
         "name": "conc-stagger",
         "mark": "__daidai_conc_stagger",
         "blocks": [
-            ('''def _apply_pin_limit(profiles: List[DeviceProfile]) -> List[DeviceProfile]:
-    selected = _selected_pins()
-    if selected is None:
-        return profiles
-    return [item for item in profiles if unquote(item.pt_pin or "") in selected]
+            ('''    return [item for item in profiles if unquote(item.pt_pin or "") in selected]
 
 
-def ready_accounts(raw: Optional[str] = None, *, start_author: bool = True) -> List[DeviceProfile]:
+def _panel_designated_jd_cookie() -> bool:
 ''',
-             '''def _apply_pin_limit(profiles: List[DeviceProfile]) -> List[DeviceProfile]:
-    selected = _selected_pins()
-    if selected is None:
-        return profiles
-    return [item for item in profiles if unquote(item.pt_pin or "") in selected]
+             '''    return [item for item in profiles if unquote(item.pt_pin or "") in selected]
 
 
 # __daidai_conc_stagger: conc 时按账号在本次选中列表里的位置错峰，默认 15 秒。
@@ -200,7 +186,7 @@ def _conc_stagger_delay() -> float:
     return selected.index(number) * seconds
 
 
-def ready_accounts(raw: Optional[str] = None, *, start_author: bool = True) -> List[DeviceProfile]:
+def _panel_designated_jd_cookie() -> bool:
 '''),
             ('''    # 必须优先用环境变量；直接读库会让所有进程都从第一个账号开始跑。
     from_env = raw is None
@@ -254,7 +240,7 @@ def ready_accounts(raw: Optional[str] = None, *, start_author: bool = True) -> L
             ('''    return selected.index(number) * seconds
 
 
-def ready_accounts(raw: Optional[str] = None, *, start_author: bool = True) -> List[DeviceProfile]:
+def _panel_designated_jd_cookie() -> bool:
 ''',
              '''    return selected.index(number) * seconds
 
@@ -378,7 +364,7 @@ def _conc_entry_fanout() -> None:
     raise SystemExit(exit_code)
 
 
-def ready_accounts(raw: Optional[str] = None, *, start_author: bool = True) -> List[DeviceProfile]:
+def _panel_designated_jd_cookie() -> bool:
 '''),
             ('''    _stagger_seconds = _conc_stagger_delay()
 ''',
