@@ -1,2 +1,6 @@
 /patch_payload.log
 /patch_invite_codes.json
+# Python 字节码缓存
+__pycache__/
+*.pyc
+*.pyo

@@ -4,18 +4,23 @@
 import atexit
 import base64
 import contextlib
+import hashlib
+import hmac
 import json
 import os
+import random
 import re
 import shlex
 import shutil
 import signal
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import uuid
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Type
@@ -2703,15 +2708,851 @@ def disable_expired_account(pin: str) -> bool:
 
 
 def note_expired_login(pin: str) -> bool:
-    """活动接口明确返回未登录。立刻禁用，并马上推送账号过期通知。"""
+    """活动接口明确返回未登录。先尝试 wskey 换票，换不到再禁用并推送过期通知。"""
     pin = unquote(str(pin or "")).strip()
     if not pin or pin == "unknown":
+        return False
+    if renew_expired_cookie(pin):
         return False
     _login_retcodes[pin] = LOGIN_EXPIRED_RETCODE
     disabled = disable_expired_account(pin)
     _remember_expired(pin)
     _push_expired_accounts()
     return disabled
+
+
+# Cookie 失效时用对应 wskey 换新 pt_key。没有对应 wskey 就按原来的失效处理。
+_BLANK_URL = "https://plogin.m.jd.com/jd-mlogin/static/html/appjmp_blank.html"
+_APPJMP_URL = "https://un.m.jd.com/cgi-bin/app/appjmp"
+_RENEW_COOLDOWN = 60
+_renewed_at: Dict[str, float] = {}
+_renew_fail: Dict[str, str] = {}
+_renewing = False
+_WSKEY_VALUE = re.compile(r"(?:^|[;&\s\"'])wskey\s*=\s*", flags=re.I)
+_JSKEY_VALUE = re.compile(r"(?:^|[;&\s\"'])jskey\s*=\s*", flags=re.I)
+_LITE_UA = (
+    "JDMobileLite/15.4.0 (iPhone; iOS; Scale/3.00);jdmall;iphone;"
+    "version/15.4.0;build/2222;network/wifi;screen/1170x2532;os/15.1.1"
+)
+
+
+def _renew_enabled() -> bool:
+    return os.environ.get("JD_CK_RENEW", "1").strip().lower() not in ("0", "false", "off")
+
+
+def _bare_pin(value: str) -> str:
+    text = unquote(str(value or "")).strip()
+    if not text:
+        return ""
+    found = re.findall(r"(?:pt_pin|pin)=([^;&\s]+)", text, flags=re.I)
+    if found:
+        return unquote(found[0]).strip()
+    return text.strip("; ")
+
+
+def _wskey_value(value: str) -> str:
+    text = unquote(str(value or "")).strip()
+    if not text:
+        return ""
+    matches = list(_WSKEY_VALUE.finditer(text))
+    if matches:
+        rest = text[matches[-1].end():]
+        if rest[:1] in ('"', "'"):
+            quote_ch = rest[0]
+            end = rest.find(quote_ch, 1)
+            found = rest[1:end] if end >= 0 else rest[1:]
+        else:
+            matched = re.match(r"[^;&\s\"']+", rest)
+            found = matched.group(0) if matched else ""
+        return unquote(found.strip().strip("\"'")).strip()
+    if "wskey=" in text.lower():
+        return ""
+    js_matches = list(_JSKEY_VALUE.finditer(text))
+    if js_matches:
+        rest = text[js_matches[-1].end():]
+        matched = re.match(r"[^;&\s\"']+", rest)
+        found = matched.group(0) if matched else ""
+        return unquote(found.strip().strip("\"'")).strip()
+    if "jskey=" in text.lower():
+        return ""
+    return unquote(text.strip("; \t\r\n\"'"))
+
+
+def _lite_secret(value: str) -> str:
+    text = unquote(str(value or "")).strip()
+    if not text:
+        return ""
+    js_matches = list(_JSKEY_VALUE.finditer(text))
+    if js_matches:
+        rest = text[js_matches[-1].end():]
+        matched = re.match(r"[^;&\s\"']+", rest)
+        found = matched.group(0) if matched else ""
+        return unquote(found.strip().strip("\"'")).strip()
+    return _wskey_value(text)
+
+
+def _pins_of_wsck(text: str) -> List[str]:
+    return [unquote(item) for item in re.findall(r"(?:pt_pin|pin)=([^;&\s]+)", str(text or ""), flags=re.I)]
+
+
+def _panel_named_values(env_name: str) -> List[str]:
+    """读面板里启用的同名环境变量。只取值，不写回。"""
+    found: List[str] = []
+    for path in _cookie_db_candidates():
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, "rb") as handle:
+                magic = handle.read(16)
+            if magic.startswith(b"SQLite format 3"):
+                conn = _sqlite_readonly(path)
+                try:
+                    tables = [row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+                    for table in tables:
+                        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(table or "")):
+                            continue
+                        columns = [row[1] for row in conn.execute(f'PRAGMA table_info("{table}")')]
+                        lower = {str(name).lower(): name for name in columns}
+                        if "name" not in lower or "value" not in lower:
+                            continue
+                        status_sql = "0"
+                        if "status" in lower:
+                            status_sql = f'"{lower["status"]}"'
+                        elif "enabled" in lower:
+                            status_sql = f'CASE WHEN "{lower["enabled"]}" THEN 0 ELSE 1 END'
+                        sql = (
+                            f'SELECT "{lower["value"]}", {status_sql} FROM "{table}" '
+                            f'WHERE "{lower["name"]}" = ?'
+                        )
+                        for value, status in conn.execute(sql, (env_name,)):
+                            if _env_disabled(status):
+                                continue
+                            text = str(value or "").strip()
+                            if text:
+                                found.append(text)
+                        if found:
+                            return found
+                finally:
+                    conn.close()
+            else:
+                with open(path, "r", encoding="utf-8-sig") as handle:
+                    data = json.load(handle)
+                rows = data
+                if isinstance(data, dict):
+                    for key in ("data", "envs"):
+                        if isinstance(data.get(key), list):
+                            rows = data[key]
+                            break
+                    else:
+                        continue
+                if not isinstance(rows, list):
+                    continue
+                for row in rows:
+                    if not isinstance(row, dict) or str(row.get("name") or "") != env_name:
+                        continue
+                    if _env_disabled(row.get("status")):
+                        continue
+                    text = str(row.get("value") or "").strip()
+                    if text:
+                        found.append(text)
+                if found:
+                    return found
+        except (OSError, ValueError, TypeError, json.JSONDecodeError, sqlite3.Error):
+            continue
+    return found
+
+
+def _wsck_chunks() -> List[str]:
+    raw = (os.environ.get("JD_WSCK") or "").strip()
+    values = [raw] if raw else []
+    if not values:
+        values = _panel_named_values("JD_WSCK")
+    chunks: List[str] = []
+    for value in values:
+        for chunk in re.split(r"[&\r\n]+", value):
+            text = chunk.strip()
+            if text:
+                chunks.append(text)
+    return chunks
+
+
+def find_wskey(pin: str = "") -> str:
+    """找这个账号对应的 wskey。先 JD_WSCK，再账号缓存里的原生会话。"""
+    pin = _bare_pin(pin)
+    chunks = _wsck_chunks()
+    unmatched = []
+    for chunk in chunks:
+        low = chunk.lower()
+        if "wskey=" not in low and "jskey=" not in low and not _wskey_value(chunk):
+            continue
+        owners = _pins_of_wsck(chunk)
+        if pin and owners and pin not in owners:
+            continue
+        if pin and owners and pin in owners:
+            return chunk
+        unmatched.append(chunk)
+    if pin and len(unmatched) == 1 and len(chunks) == 1:
+        return unmatched[0]
+    profile = None
+    try:
+        profile = current_profile()
+    except RuntimeError:
+        profile = load_profile(pin) if pin else None
+    if profile is not None:
+        extra = {}
+        raw = (profile.extra or "").strip()
+        if raw:
+            try:
+                loaded = json.loads(raw)
+            except ValueError:
+                loaded = None
+            if isinstance(loaded, dict):
+                extra = loaded
+        native = extra.get("native")
+        if isinstance(native, dict):
+            cookie = str(native.get("cookie") or "")
+            if "wskey=" in cookie.lower() or "jskey=" in cookie.lower():
+                return cookie
+    return ""
+
+
+def live_cookie(cookie: str) -> str:
+    """请求发出前换成这个号当前的 pt_key。网页 thor 和原生 wskey 不改。"""
+    text = str(cookie or "")
+    if _renewing:
+        return text
+    if "pt_key=" not in text or "pt_pin=" not in text:
+        return text
+    pin = account_name(text)
+    if not pin or pin == "unknown":
+        return text
+    profile = None
+    try:
+        current = current_profile()
+        if _bare_pin(current.pt_pin) == pin:
+            profile = current
+    except RuntimeError:
+        profile = None
+    if profile is None:
+        profile = load_profile(pin)
+    if profile is None or not profile.pt_key:
+        return text
+    if f"pt_key={profile.pt_key}" in text:
+        return text
+    updated = re.sub(r"pt_key=[^;]*", "pt_key=%s" % profile.pt_key, text, count=1)
+    return updated
+
+
+def rewrite_request_headers(headers: Dict[str, Any]) -> Dict[str, Any]:
+    cookie = headers.get("Cookie")
+    if cookie is None:
+        cookie = headers.get("cookie")
+        key = "cookie"
+    else:
+        key = "Cookie"
+    if not cookie:
+        return headers
+    updated = live_cookie(str(cookie))
+    if updated == cookie:
+        return headers
+    changed = dict(headers)
+    changed[key] = updated
+    return changed
+
+
+def payload_login_expired(data: Any) -> bool:
+    """接口正文明确是未登录时才换票，避免把别的业务码当成掉线。"""
+    if isinstance(data, dict):
+        if data.get("login") is False:
+            return True
+        inner = data.get("data") if isinstance(data.get("data"), dict) else {}
+        if inner.get("login") is False:
+            return True
+        parts = [
+            data.get("msg"),
+            data.get("message"),
+            data.get("resultMsg"),
+            data.get("echo"),
+            data.get("errorMessage"),
+            inner.get("msg"),
+            inner.get("message"),
+        ]
+        text = " ".join(str(item or "") for item in parts)
+    else:
+        text = str(data or "")
+    return any(mark in text for mark in ("未登录", "尚未登录", "请先登录", "请登录", "登录状态失效"))
+
+
+def login_expired_error(exc: BaseException) -> bool:
+    text = str(exc or "")
+    return any(
+        mark in text
+        for mark in ("未登录", "尚未登录", "请先登录", "Cookie 已失效", "Cookie已失效", "登录状态失效", "Cookie 可能已失效")
+    )
+
+
+def _cookie_value(cookies: Dict[str, str], name: str) -> str:
+    for key, value in cookies.items():
+        if str(key).lower() == name.lower():
+            return str(value or "").strip()
+    return ""
+
+
+def _cookies_from_response(response) -> Dict[str, str]:
+    found: Dict[str, str] = {}
+    jar = response.cookies.get_dict() if getattr(response, "cookies", None) is not None else {}
+    found.update(jar)
+    raw = ""
+    for key, value in (response.headers or {}).items():
+        if str(key).lower() == "set-cookie":
+            raw = str(value or "")
+            break
+    for line in raw.splitlines():
+        first = line.split(";", 1)[0]
+        name, sep, value = first.partition("=")
+        if sep and name.strip():
+            found[name.strip()] = value.strip()
+    return found
+
+
+def _ticket_ok(token_key: str) -> bool:
+    text = (token_key or "").strip()
+    if not text or text == "xxx" or text.startswith("@"):
+        return False
+    return "fake" not in text.lower()
+
+
+def _native_session_of(profile: Optional[DeviceProfile]) -> Dict[str, str]:
+    if profile is None:
+        return {}
+    raw = (profile.extra or "").strip()
+    if not raw:
+        return {}
+    try:
+        extra = json.loads(raw)
+    except ValueError:
+        return {}
+    native = extra.get("native") if isinstance(extra, dict) else None
+    if not isinstance(native, dict):
+        return {}
+    cookie = str(native.get("cookie") or "")
+    if "wskey=" not in cookie.lower():
+        return {}
+    return {str(key): str(value or "") for key, value in native.items()}
+
+
+def _appjmp_cookie(token_key: str, user_agent: str) -> Tuple[str, str]:
+    response = pool.get(
+        _APPJMP_URL,
+        params={"tokenKey": token_key, "to": _BLANK_URL},
+        headers={
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "User-Agent": user_agent,
+            "x-requested-with": "com.jingdong.app.mall",
+        },
+        allow_redirects=False,
+        timeout=20,
+    )
+    cookies = _cookies_from_response(response)
+    pt_key = _cookie_value(cookies, "pt_key")
+    pt_pin = unquote(_cookie_value(cookies, "pt_pin"))
+    return pt_key, pt_pin
+
+
+def _convert_native(profile: DeviceProfile) -> Tuple[str, str, str]:
+    """用账号缓存里的原生会话换票。返回 (pt_key, pt_pin, 失败原因)。"""
+    try:
+        from native_client import NativeSession, native_json
+    except Exception as exc:
+        return "", "", f"原生换票组件加载失败：{exc}"
+    try:
+        session = NativeSession(profile)
+        data = native_json(
+            session,
+            "genToken",
+            {"to": _BLANK_URL},
+            "com.jingdong.app.mall.WebActivity",
+        )
+    except Exception as exc:
+        return "", "", f"原生换票失败：{exc}"
+    token_key = str(data.get("tokenKey") or "")
+    if not _ticket_ok(token_key):
+        return "", "", "原生换票没有拿到有效票据"
+    ua = profile.user_agent or "jdapp;android"
+    pt_key, pt_pin = _appjmp_cookie(token_key, ua)
+    return pt_key, pt_pin, ""
+
+
+def _wskey_sign_core(raw: bytes) -> bytes:
+    table = [0x37, 0x92, 0x44, 0x68, 0xA5, 0x3D, 0xCC, 0x7F, 0xBB, 0xF, 0xD9, 0x88, 0xEE, 0x9A, 0xE9, 0x5A]
+    key2 = b"80306f4370b39fd5630ad0529f77adb6"
+    out = [0 for _ in range(len(raw))]
+    for index in range(len(raw)):
+        r0 = int(raw[index])
+        r2 = table[index & 0xF]
+        r4 = int(key2[index & 7])
+        r0 = r2 ^ r0
+        r0 = r0 ^ r4
+        r0 = r0 + r2
+        r2 = r2 ^ r0
+        r1 = int(key2[index & 7])
+        r2 = r2 ^ r1
+        out[index] = r2 & 0xFF
+    return bytes(out)
+
+
+def _wskey_sign(function_id: str, body: str, uuid_str: str, client: str, client_version: str, stamp: int, sv: str) -> str:
+    joined = "functionId=%s&body=%s&uuid=%s&client=%s&clientVersion=%s&st=%s&sv=%s" % (
+        function_id,
+        body,
+        uuid_str,
+        client,
+        client_version,
+        stamp,
+        sv,
+    )
+    digest = _wskey_sign_core(joined.encode("utf-8"))
+    return hashlib.md5(base64.b64encode(digest)).hexdigest()
+
+
+def _wskey_b64(text: str) -> str:
+    src = "KLMNOPQRSTABCDEFGHIJUVWXYZabcdopqrstuvwxefghijklmnyz0123456789+/"
+    dst = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    return base64.b64encode(text.encode("utf-8")).decode("utf-8").translate(str.maketrans(src, dst))
+
+
+def _wskey_ua() -> str:
+    stamp = round(time.time() * 1000)
+    aid = _wskey_b64("".join(str(uuid.uuid4()).split("-"))[16:])
+    oaid = _wskey_b64("".join(str(uuid.uuid4()).split("-"))[16:])
+    return (
+        'jdapp;android;11.1.4;;;appBuild/98176;ef/1;ep/{"hdid":"JM9F1ywUPwflvMIpYPok0tt5k9kW4ArJEU3lfLhxBqw=",'
+        '"ts":%s,"ridx":-1,"cipher":{"sv":"CJS=","ad":"%s","od":"%s","ov":"CzO=","ud":"%s"},'
+        '"ciphertype":5,"version":"1.2.0","appname":"com.jingdong.app.mall"};Mozilla/5.0 (Linux; Android 12; M2102K1C '
+        "Build/SKQ1.220303.001; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/97.0.4692.98 Mobile Safari/537.36"
+        % (stamp, aid, oaid, aid)
+    )
+
+
+def _convert_wsck(pin: str, wsck: str) -> Tuple[str, str, str]:
+    """只有 pin 和 wskey 时，按常见的 genToken 再 appjmp 换票。"""
+    if "jskey=" in str(wsck or "").lower() and "wskey=" not in str(wsck or "").lower():
+        return "", "", "这边换票需要 wskey"
+    wskey = _wskey_value(wsck)
+    if not wskey:
+        return "", "", "wskey 为空或格式不对"
+    owners = _pins_of_wsck(wsck)
+    cookie_pin = owners[0] if owners else pin
+    cookie = "pin=%s;wskey=%s;" % (cookie_pin, wskey)
+    suid = "".join(str(uuid.uuid4()).split("-"))[16:]
+    buid = _wskey_b64(suid)
+    stamp = round(time.time() * 1000)
+    sv = random.choice(["102", "111", "120"])
+    ep = json.dumps(
+        {
+            "hdid": "JM9F1ywUPwflvMIpYPok0tt5k9kW4ArJEU3lfLhxBqw=",
+            "ts": stamp,
+            "ridx": -1,
+            "cipher": {
+                "area": "CV8yEJUzXzU0CNG0XzK=",
+                "d_model": "JWunCVVidRTr",
+                "wifiBssid": "dW5hbw93bq==",
+                "osVersion": "CJS=",
+                "d_brand": "WQvrb21f",
+                "screen": "CJuyCMenCNq=",
+                "uuid": buid,
+                "aid": buid,
+                "openudid": buid,
+            },
+            "ciphertype": 5,
+            "version": "1.2.0",
+            "appname": "com.jingdong.app.mall",
+        },
+        separators=(",", ":"),
+    )
+    body = '{"to":"https%3a%2f%2fplogin.m.jd.com%2fjd-mlogin%2fstatic%2fhtml%2fappjmp_blank.html"}'
+    sign = _wskey_sign("genToken", body, suid, "android", "11.1.4", stamp, sv)
+    params = {
+        "functionId": "genToken",
+        "clientVersion": "11.1.4",
+        "build": "98176",
+        "client": "android",
+        "partner": "google",
+        "oaid": suid,
+        "sdkVersion": "31",
+        "lang": "zh_CN",
+        "harmonyOs": "0",
+        "networkType": "UNKNOWN",
+        "uemps": "0-2",
+        "ext": '{"prstate": "0", "pvcStu": "1"}',
+        "eid": "eidAcef08121fds9MoeSDdMRQ1aUTyb1TyPr2zKHk5Asiauw+K/WvS1Ben1cH6N0UnBd7lNM50XEa2kfCcA2wwThkxZc1MuCNtfU/oAMGBqadgres4BU",
+        "ef": "1",
+        "ep": ep,
+        "st": stamp,
+        "sign": sign,
+        "sv": sv,
+    }
+    ua = _wskey_ua()
+    try:
+        response = pool.post(
+            "https://api.m.jd.com/client.action",
+            params=params,
+            data="body=%7B%22to%22%3A%22https%253a%252f%252fplogin.m.jd.com%252fjd-mlogin%252fstatic%252fhtml%252fappjmp_blank.html%22%7D&",
+            headers={
+                "Cookie": cookie,
+                "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+                "User-Agent": ua,
+            },
+            timeout=15,
+        )
+        payload = response.json()
+    except Exception as exc:
+        return "", "", f"wskey 换票请求失败：{exc}"
+    token_key = str((payload or {}).get("tokenKey") or "")
+    if not _ticket_ok(token_key):
+        return "", "", "wskey 无效或已过期"
+    pt_key, pt_pin = _appjmp_cookie(token_key, ua)
+    return pt_key, pt_pin, ""
+
+
+def _cookie_field(text: str, name: str) -> str:
+    matched = re.search(r"(?:^|[;&\s])%s=([^;&\s]+)" % re.escape(name), str(text or ""), flags=re.I)
+    return unquote(matched.group(1)).strip() if matched else ""
+
+
+def _lite_profile(profile: Optional[DeviceProfile], wsck: str) -> Tuple[str, str, str, str]:
+    ua = ""
+    if profile is not None:
+        ua = str(profile.user_agent or "")
+    if "jdmobilelite" not in ua.lower():
+        ua = _LITE_UA
+    android = "android" in ua.lower()
+    appid = "lite-android" if android else "lite-apple"
+    client = "android" if android else "ios"
+    version = "15.4.0" if android else "9.4.0"
+    return ua, appid, client, version
+
+
+def _lite_post(function_id: str, body: str, cookie: str, ua: str, appid: str, client: str, version: str) -> Dict[str, Any]:
+    suid = "".join(str(uuid.uuid4()).split("-"))[16:]
+    stamp = round(time.time() * 1000)
+    sv = random.choice(["102", "111", "120"])
+    sign = _wskey_sign(function_id, body, suid, client, version, stamp, sv)
+    form = {
+        "functionId": function_id,
+        "appid": appid,
+        "body": body,
+        "build": "2222",
+        "client": client,
+        "clientVersion": version,
+        "uuid": suid,
+        "st": str(stamp),
+        "sv": sv,
+        "sign": sign,
+    }
+    headers = {
+        "Cookie": cookie,
+        "User-Agent": ua,
+        "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+        "j-e-c": (
+            "%%7B%%22hdid%%22%%3A%%22JM9F1ywUPwflvMIpYPok0tt5k9kW4ArJEU3lfLhxBqw%%3D%%22%%2C%%22ts%%22%%3A%s"
+            "%%2C%%22ridx%%22%%3A-1%%2C%%22cipher%%22%%3A%%7B%%22pin%%22%%3A%%22awHpZXZ1JQrEHW9uHvvB%%22%%7D%%2C"
+            "%%22ciphertype%%22%%3A5%%2C%%22version%%22%%3A%%221.2.1%%22%%2C%%22appname%%22%%3A%%22com.jd.jdlite%%22%%7D"
+            % stamp
+        ),
+        "x-rp-client": "%s_4.0.0" % ("android" if client == "android" else "ios"),
+        "x-rp-onf": "appid",
+        "x-referer-package": "com.jd.jdlite",
+        "charset": "UTF-8",
+        "x-referer-page": "com.jd.lib.login.NewLoginActivity",
+    }
+    response = pool.post(
+        "https://api.m.jd.com/client.action",
+        data=form,
+        headers=headers,
+        timeout=15,
+    )
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+    cookies = _cookies_from_response(response)
+    if cookies.get("pt_key") and not payload.get("pt_key"):
+        payload["pt_key"] = cookies.get("pt_key")
+    if cookies.get("pt_pin") and not payload.get("pt_pin"):
+        payload["pt_pin"] = cookies.get("pt_pin")
+    return payload
+
+
+def _convert_lite(pin: str, wsck: str, profile: Optional[DeviceProfile]) -> Tuple[str, str, str]:
+    """特价版换票：wmHome、newUserInfo，再 ptLogin 换 pt_key。"""
+    native_cookie = ""
+    if profile is not None:
+        extra_raw = (profile.extra or "").strip()
+        if extra_raw:
+            try:
+                extra = json.loads(extra_raw)
+            except ValueError:
+                extra = {}
+            native = extra.get("native") if isinstance(extra, dict) else None
+            if isinstance(native, dict):
+                native_cookie = str(native.get("cookie") or "")
+    secret = _lite_secret(wsck) or _lite_secret(native_cookie)
+    if not secret:
+        return "", "", "特价换票没有可用的 jskey 或 wskey"
+    pin_hash = _cookie_field(wsck, "pin_hash") or _cookie_field(native_cookie, "pin_hash")
+    if not pin_hash and profile is not None:
+        extra_raw = (profile.extra or "").strip()
+        if not pin_hash and extra_raw:
+            try:
+                extra = json.loads(extra_raw)
+            except ValueError:
+                extra = {}
+            if isinstance(extra, dict):
+                pin_hash = str(extra.get("pin_hash") or "")
+    ept_pin = ""
+    old_key = ""
+    if profile is not None:
+        old_key = str(profile.pt_key or "")
+        extra_raw = (profile.extra or "").strip()
+        if extra_raw:
+            try:
+                extra = json.loads(extra_raw)
+            except ValueError:
+                extra = {}
+            if isinstance(extra, dict):
+                ept_pin = str(extra.get("ept_pin") or "")
+    ua, appid, client, version = _lite_profile(profile, wsck)
+    if ept_pin and client == "android":
+        ept_pin = ept_pin.upper()
+    cookie = "wskey=%s;pin=%s;" % (secret, quote(pin, safe=""))
+    if pin_hash:
+        cookie += "pin_hash=%s;" % pin_hash
+    try:
+        _lite_post(
+            "wmHome",
+            '{"messageIconHidden":true,"taroSDKVersion":"1.18.50","screens":"0","hideWalletData":"0","equalScaling":true,"locationArea":"0_0_0_0","userData":"","lbsArea":"16_1341_1347_44750","overseas":"","lbsLat":"23.940061","menuTimeStamp":"%s","headTaskRefresh":"0","lbsLng":"117.613088","todayFirst":"2","employFlag":"0"}'
+            % int(time.time() * 1000),
+            cookie,
+            ua,
+            appid,
+            client,
+            version,
+        )
+        _lite_post(
+            "newUserInfo",
+            '{"flag":"nickname","fromSource":1,"sourceLevel":"1"}',
+            cookie,
+            ua,
+            appid,
+            client,
+            version,
+        )
+        short_body = '{"appid":1125,"sceneid":4,"bizSeq":321}'
+        long_body = '{"sceneid":4,"ptlogin_key":"%s","appid":1125,"bizSeq":45,"ptlogin_pin":"%s"}' % (old_key, ept_pin)
+        payload = _lite_post("ptLogin", short_body, cookie, ua, appid, client, version)
+        pt_key = str(payload.get("pt_key") or "")
+        if not pt_key or "fake" in pt_key.lower():
+            payload = _lite_post("ptLogin", long_body, cookie, ua, appid, client, version)
+            pt_key = str(payload.get("pt_key") or "")
+    except Exception as exc:
+        return "", "", f"特价换票请求失败：{exc}"
+    got_pin = unquote(str(payload.get("pt_pin") or pin))
+    if not pt_key or pt_key.startswith("fake_") or "fake" in pt_key.lower():
+        return "", "", "特价换票没有换出登录态"
+    new_ept = str(payload.get("ept_pin") or "")
+    if new_ept and profile is not None:
+        extra = {}
+        extra_raw = (profile.extra or "").strip()
+        if extra_raw:
+            try:
+                loaded = json.loads(extra_raw)
+            except ValueError:
+                loaded = None
+            if isinstance(loaded, dict):
+                extra = loaded
+        extra["ept_pin"] = new_ept
+        if pin_hash:
+            extra["pin_hash"] = pin_hash
+        profile.extra = json.dumps(extra, ensure_ascii=False, separators=(",", ":"))
+    return pt_key, got_pin, ""
+
+
+def _replace_stored_pt_key(pin: str, pt_key: str) -> None:
+    cookie = "pt_key=%s;pt_pin=%s;" % (pt_key, pin)
+    current = os.environ.get("JD_COOKIE", "")
+    if current:
+        parts = re.split(r"(&)", current)
+        changed = False
+        rebuilt = []
+        for part in parts:
+            if part == "&":
+                rebuilt.append(part)
+                continue
+            owners = [unquote(item) for item in re.findall(r"pt_pin=([^;&\s]+)", part, flags=re.I)]
+            if pin in owners and "pt_key=" in part:
+                rebuilt.append(re.sub(r"pt_key=[^;]*", "pt_key=%s" % pt_key, part, count=1))
+                changed = True
+            else:
+                rebuilt.append(part)
+        if changed:
+            os.environ["JD_COOKIE"] = "".join(rebuilt)
+        elif "pt_key=" in current and pin in current:
+            os.environ["JD_COOKIE"] = re.sub(r"pt_key=[^;]*", "pt_key=%s" % pt_key, current, count=1)
+    for entry in _cookie_entries():
+        value = str(entry.get("value") or "")
+        pins = _pins_for_value(value)
+        if pin not in pins or "pt_key=" not in value:
+            continue
+        updated = value
+        chunks = re.split(r"(&)", value)
+        rebuilt = []
+        touched = False
+        for part in chunks:
+            if part == "&":
+                rebuilt.append(part)
+                continue
+            owners = [unquote(item) for item in re.findall(r"pt_pin=([^;&\s]+)", part, flags=re.I)]
+            if pin in owners and "pt_key=" in part:
+                rebuilt.append(re.sub(r"pt_key=[^;]*", "pt_key=%s" % pt_key, part, count=1))
+                touched = True
+            else:
+                rebuilt.append(part)
+        if touched:
+            updated = "".join(rebuilt)
+        if updated == value:
+            continue
+        save = entry.get("save")
+        if save is None:
+            continue
+        try:
+            save(updated)
+        except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
+            print(f"账号 {pin} 换票成功，但 JD_COOKIE 没有写回：{exc}")
+    profile = None
+    try:
+        current_profile_obj = current_profile()
+        if _bare_pin(current_profile_obj.pt_pin) == pin:
+            profile = current_profile_obj
+    except RuntimeError:
+        profile = None
+    cached = load_profile(pin)
+    target = profile or cached
+    if target is None:
+        return
+    target.pt_key = pt_key
+    target.pt_pin = pin
+    target.pt_key_at = datetime.now(EARNINGS_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    save_profile(target)
+    if cached is not None and profile is not None and cached is not profile:
+        cached.pt_key = pt_key
+        cached.pt_key_at = target.pt_key_at
+        cached.extra = target.extra
+        save_profile(cached)
+
+
+def _verify_new_cookie(cookie: str, profile: Optional[DeviceProfile]) -> bool:
+    headers = {
+        "Cookie": cookie,
+        "Accept": "*/*",
+        "Connection": "close",
+        "Referer": "https://plogin.m.jd.com/",
+        "Host": "plogin.m.jd.com",
+        "Accept-Language": "zh-cn",
+    }
+    if profile is not None and profile.user_agent:
+        headers["User-Agent"] = profile.user_agent
+    try:
+        resp = pool.get(
+            "https://plogin.m.jd.com/cgi-bin/ml/islogin",
+            headers=headers,
+            timeout=30,
+        ).json()
+        return str(resp.get("islogin")) == "1"
+    except Exception:
+        return False
+
+
+def renew_expired_cookie(pin: str) -> str:
+    """Cookie 失效后换一张新票。成功返回新 Cookie，没有对应 wskey 或换不到返回空。"""
+    global _renewing
+    pin = _bare_pin(pin)
+    if not pin or pin == "unknown":
+        return ""
+    if not _renew_enabled():
+        return ""
+    if _renewing:
+        return ""
+    failed = _renew_fail.get(pin, "")
+    if failed in ("no_wskey", "bad_wskey"):
+        return ""
+    last_ok = _renewed_at.get(pin, 0.0)
+    if last_ok and time.monotonic() - last_ok < _RENEW_COOLDOWN:
+        profile = None
+        try:
+            current = current_profile()
+            if _bare_pin(current.pt_pin) == pin:
+                profile = current
+        except RuntimeError:
+            profile = load_profile(pin)
+        if profile is not None and profile.pt_key:
+            return profile.cookie
+        return ""
+    wsck = find_wskey(pin)
+    profile = None
+    try:
+        current = current_profile()
+        if _bare_pin(current.pt_pin) == pin:
+            profile = current
+    except RuntimeError:
+        profile = load_profile(pin)
+    native = _native_session_of(profile)
+    if not wsck and not native:
+        _renew_fail[pin] = "no_wskey"
+        print(f"账号 {pin} 没有对应 wskey，跳过换票")
+        return ""
+    print(f"账号 {pin} Cookie 失效，先用这边的 wskey 换票")
+    _renewing = True
+    try:
+        pt_key = ""
+        got_pin = ""
+        reason = ""
+        if native and profile is not None:
+            pt_key, got_pin, reason = _convert_native(profile)
+        if (not pt_key or pt_key.startswith("fake_")) and wsck:
+            pt_key, got_pin, reason = _convert_wsck(pin, wsck)
+        if not pt_key or pt_key.startswith("fake_") or "fake" in pt_key.lower():
+            print(f"账号 {pin} 这边换票不行，改试特价换票")
+            lite_src = wsck or (native.get("cookie") if native else "")
+            pt_key, got_pin, lite_reason = _convert_lite(pin, lite_src, profile)
+            if lite_reason:
+                reason = lite_reason
+        if not pt_key or pt_key.startswith("fake_") or "fake" in pt_key.lower():
+            _renew_fail[pin] = "bad_wskey" if "无效" in (reason or "") else "fail"
+            print(f"账号 {pin} 换票失败：{reason or '没有换出登录态'}")
+            return ""
+        if got_pin and got_pin != pin:
+            print(f"账号 {pin} 换票失败：换出的账号不一致")
+            return ""
+        cookie = "pt_key=%s;pt_pin=%s;" % (pt_key, pin)
+        if not _verify_new_cookie(cookie, profile):
+            print(f"账号 {pin} 这边换出的票复核没过，改试特价换票")
+            lite_src = wsck or (native.get("cookie") if native else "")
+            pt_key, got_pin, lite_reason = _convert_lite(pin, lite_src, profile)
+            cookie = "pt_key=%s;pt_pin=%s;" % (pt_key, pin) if pt_key else ""
+            if not cookie or not _verify_new_cookie(cookie, profile):
+                print(f"账号 {pin} 换票失败：{lite_reason or '新票没有通过登录复核'}")
+                return ""
+        _replace_stored_pt_key(pin, pt_key)
+        _renewed_at[pin] = time.monotonic()
+        _renew_fail.pop(pin, None)
+        _login_retcodes[pin] = "0"
+        print(f"账号 {pin} 换票成功")
+        return cookie
+    finally:
+        _renewing = False
 
 
 def query_nickname(cookie: str) -> Optional[str]:
@@ -2723,6 +3564,7 @@ def query_nickname(cookie: str) -> Optional[str]:
     missing = profile.missing()
     if missing:
         raise ValueError(_incomplete_message(pin, profile).replace("，已跳过", ""))
+    cookie = live_cookie(cookie)
     resp = pool.get(
         "https://plogin.m.jd.com/cgi-bin/ml/islogin",
         headers={
@@ -2740,6 +3582,10 @@ def query_nickname(cookie: str) -> Optional[str]:
         _login_retcodes[pin] = "0"
         return pin
     _login_retcodes[pin] = LOGIN_EXPIRED_RETCODE
+    if not _renewing:
+        renewed = renew_expired_cookie(pin)
+        if renewed:
+            return query_nickname(renewed)
     return None
 
 
@@ -2795,6 +3641,29 @@ def run_account(
             if "火爆" in str(exc):
                 print(f"账号 {name} 活动火爆，跳过: {exc}")
                 return True
+            if login_expired_error(exc):
+                renewed = renew_expired_cookie(name)
+                if not renewed:
+                    print(f"账号 {name} Cookie 已失效！请重新获取")
+                    disable_expired_account(name)
+                    return False
+                print(f"账号 {name} 已换票，继续")
+                try:
+                    action()
+                    print(f"账号 {name} 处理完毕")
+                    return True
+                except HotSkip as hot_exc:
+                    print(hot_exc)
+                    return True
+                except ProxyError as proxy_exc:
+                    print(proxy_exc)
+                    return False
+                except errors as retry_exc:
+                    if login_expired_error(retry_exc):
+                        print(f"账号 {name} Cookie 已失效！请重新获取")
+                        disable_expired_account(name)
+                        return False
+                    exc = retry_exc
             if attempt >= attempts:
                 print(f"账号 {name} 连续{attempts}次失败，跳过: {exc}")
                 return False
@@ -3267,6 +4136,7 @@ def run_main(
             if not signed_in:
                 failed += 1
                 continue
+            cookie = profile.cookie
             ok = run_account(
                 name,
                 lambda cookie=cookie: start(cookie),
@@ -3295,3 +4165,6 @@ if __name__ == "__main__":
             sys.exit(1)
         json.dump(rows, sys.stdout, ensure_ascii=False)
         sys.stdout.write("\n")
+
+
+pool.rewrite_headers = rewrite_request_headers
