@@ -3,7 +3,7 @@
 '''
 new Env('京豆收益通知');
 30 18 * * * earnings_notify.py
-版本：20261221
+版本：20261231
 '''
 """JDOOOK 京豆通知：按账号查询京东服务端接口，推送今日获得京豆、当前余额和即将过期京豆。
 
@@ -203,17 +203,23 @@ def load_jdook_modules(jdook_dir: str):
     if jdook_dir not in sys.path:
         sys.path.insert(0, jdook_dir)
     import _boot  # noqa: F401  装上密文加载器
-    from account_common import load_profile
+    from account_common import account_session, load_profile, query_nickname, save_profile
     from edge_bridge import EdgeBridge, H5stError, page_send
     from task_common import compact
-    return load_profile, EdgeBridge, H5stError, page_send, compact
+    return (
+        account_session, load_profile, query_nickname, save_profile,
+        EdgeBridge, H5stError, page_send, compact,
+    )
 
 
 def describe_error(data: Dict[str, Any]) -> str:
     code = str(data.get("code") or "").strip()
     msg = str(data.get("msg") or data.get("message") or data.get("echo") or "").strip()
     text = f"{code} {msg}".strip()
-    if any(word in text for word in ("未登录", "请先登录", "登录失效", "登录已失效", "not login", "notLogin", "no login")):
+    if any(word in text for word in (
+        "未登录", "未登陆", "请先登录", "请先登陆", "登录失效", "登陆失效",
+        "登录已失效", "登录状态失效", "not login", "notLogin", "no login",
+    )):
         return "Cookie 已失效"
     if not msg and not code:
         return "接口返回异常"
@@ -322,7 +328,10 @@ def _failure(reason: str) -> Dict[str, Any]:
 
 
 def query_account(account: Dict[str, str], mods, today_text: str) -> Dict[str, Any]:
-    load_profile, EdgeBridge, H5stError, page_send, compact = mods
+    (
+        account_session, load_profile, query_nickname, save_profile,
+        EdgeBridge, H5stError, page_send, compact,
+    ) = mods
     try:
         profile = load_profile(account["pin"])
     except Exception:
@@ -330,17 +339,34 @@ def query_account(account: Dict[str, str], mods, today_text: str) -> Dict[str, A
     if profile is None or not str(getattr(profile, "user_agent", "") or "").strip():
         return _failure("缺少设备信息")
 
+    cookie = str(account.get("cookie") or "")
+    matched = re.search(r"pt_key=([^;\s]+)", cookie)
+    if not matched:
+        return _failure("缺少 pt_key")
+    # 面板里更新 JD_COOKIE 后，缓存里的旧 pt_key 不能反过来盖掉新 Cookie。
+    if str(getattr(profile, "pt_key", "") or "") != matched.group(1):
+        profile.pt_key = matched.group(1)
+        try:
+            save_profile(profile)
+        except Exception:
+            pass
+
     bridge = None
     try:
-        bridge = EdgeBridge(
-            profile.user_agent,
-            BEAN_PAGE,
-            cookie=account["cookie"],
-            headless="接口会被判定为 403",
-        )
-        income, balance, expiring, error = query_bean(
-            bridge, account["cookie"], profile, compact, page_send, today_text
-        )
+        with account_session(profile):
+            # 和项目脚本一样先做登录校验；失效时由它触发换票/更新缓存。
+            nickname = query_nickname(profile.cookie)
+            if not nickname:
+                return _failure("Cookie 已失效")
+            bridge = EdgeBridge(
+                profile.user_agent,
+                BEAN_PAGE,
+                cookie=profile.cookie,
+                headless="接口会被判定为 403",
+            )
+            income, balance, expiring, error = query_bean(
+                bridge, profile.cookie, profile, compact, page_send, today_text
+            )
         if error:
             return _failure(error)
         return {
