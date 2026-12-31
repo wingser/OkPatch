@@ -21,7 +21,6 @@ JD_CONC_ALL 未开启（缺省或 0）时串行执行：每个账号等上一个
 今天的每一份日志都看，不只看最新一份。早先跑完、后来又失败的，仍算完成。
 今天的日志里有这个号的「账号 处理完毕」才算顺利跑完。脚本日志和一键完成日志只要有一边写了，就不再跑。
 中途失效后重跑，已经顺利跑完的脚本仍会跳过。
-这个号的 Cookie 失效后，后面的任务不再跑。
 排行榜做任务的日志里要有「投票结束」或「没有剩余投票」才算完成，只有「处理完毕」下次还要跑。
 任务名称里带「集电量」「捕鱼」「收益统计」「豆子7天统计」「小说赚钱」「刷视频」「网页签到中心」「自动评价」或「wskey转换」的跳过。
 青龙任务 isDisabled 为 1，或呆呆任务 status 为 0，这条脚本不再跑。同一个脚本还有一条开着就照跑。
@@ -30,6 +29,7 @@ JD_RUN_DISABLED=1 时，面板禁用的脚本也会被执行；缺省不执行�
 任务顺序按作者 TASK_ORDER（京豆多的在前，按最近三天合计），没列进来的排在后面按文件名。
 放在同级目录（如 OkPatch）运行时，任务脚本从同级的 JDOOK 订阅目录读取和执行，也可用 JDOOK_DIR 指定。
 每次给账号拉起子进程前，都会重新从面板库读取这个账号当前启用的 CK，中途更新环境变量里的 CK 对后续任务立即生效；库里已没有该账号启用的 CK 时跳过该账号。
+某个任务里这个号的 CK 失效不会影响后面的任务：下一个任务前仍会重新读取面板库，CK 更新后继续执行。只有面板里这个号的 CK 仍处于启用状态才继续，禁用或删除后跳过。
 逐账号输出行（子进程输出和本脚本的逐账号提示）都以 [<pin>#序号] 开头，序号按本轮启动时的账号顺序 1..N，面板实时日志会据此按 #序号 过滤；各任务日志文件里仍写原始无前缀输出。
 
 这次跑出来的输出会再写一份到该任务的日志目录，下次才能看出今天跑过。
@@ -83,18 +83,14 @@ from account_common import (  # noqa: E402
     _daidai_db_candidates,
     _ql_db_candidates,
     _sqlite_readonly,
-    account_session,
-    disable_expired_account,
     earnings_money,
     earnings_today,
     load_all_earnings,
     note_run,
     notify,
-    query_nickname,
     ready_accounts,
     run_entry,
 )
-from proxy_pool import HotSkip, ProxyError, pool  # noqa: E402
 
 ENV_NAME = re.compile(r"""new Env\(\s*['"](.+?)['"]\s*\)""")
 SKIP_NAMES = ("集电量", "捕鱼", "收益统计", "豆子7天统计", "小说赚钱", "刷视频", "网页签到中心", "自动评价", "wskey转换")
@@ -166,7 +162,6 @@ CHILD_SETUP = (
     re.compile(r"^JD_COOKIE 已只保留 pt_key 和 pt_pin$"),
     re.compile(r"^JD_COOKIE 没有改成只保留 pt_key 和 pt_pin:"),
 )
-EXPIRED_LINE = re.compile(r"Cookie 已失效|Cookie已失效")
 _DIR_BANNER: Dict[str, str] = {}
 _BY_TASK: Dict[str, List[str]] = {}
 _TASK_IDS: Dict[str, List[Tuple[str, str]]] = {}
@@ -700,18 +695,6 @@ def _show_child_line(line: str) -> bool:
     return not any(pattern.search(text) for pattern in CHILD_SETUP)
 
 
-def cookie_expired_in(output: str, pin: str) -> bool:
-    if EXPIRED_LINE.search(output):
-        return True
-    texts = _pin_texts(pin)
-    return any(f"账号 {text} 已禁用" in output for text in texts)
-
-
-def pin_finished_in(output: str, pin: str) -> bool:
-    texts = _pin_texts(pin)
-    return any(re.search(rf"账号\s+{re.escape(text)}\s+处理完毕", output) for text in texts)
-
-
 def rank_vote_done(paths: Sequence[str], pin: str) -> bool:
     """排行榜要投完票才算完成。只有「处理完毕」、没有投票结束或没有剩余投票的，下次还要跑。"""
     texts = _pin_texts(pin)
@@ -745,33 +728,6 @@ def rank_vote_done(paths: Sequence[str], pin: str) -> bool:
                 if done and done.group(1) in texts and vote_ok:
                     return True
     return False
-
-
-def pin_logged_in(profile, prefix: str = "") -> Optional[bool]:
-    """True 仍有效，False 已失效，None 这次没查清，不当失效。"""
-    pin = unquote(profile.pt_pin or "")
-    try:
-        pool.begin_account()
-    except ProxyError as exc:
-        print(f"{prefix}{exc}")
-        return None
-    with account_session(profile):
-        try:
-            nickname = query_nickname(profile.cookie)
-        except HotSkip as exc:
-            print(f"{prefix}{exc}")
-            return None
-        except ProxyError as exc:
-            print(f"{prefix}{exc}")
-            return None
-        except Exception as exc:
-            print(f"{prefix}账号 {pin} 登录校验异常: {exc}")
-            return None
-        if nickname is None:
-            print(f"{prefix}账号 {pin} Cookie 已失效！请重新获取")
-            disable_expired_account(pin)
-            return False
-        return True
 
 
 def _as_int(value) -> int:
@@ -906,10 +862,9 @@ def _fresh_cookie_for(pin: str) -> Optional[str]:
     return ""
 
 
-def _pump_output(prefix: str, stream, handle, captured: List[str]) -> None:
+def _pump_output(prefix: str, stream, handle) -> None:
     try:
         for line in iter(stream.readline, ""):
-            captured.append(line)
             if _show_child_line(line):
                 sys.stdout.write((prefix + line) if prefix else line)
                 sys.stdout.flush()
@@ -929,7 +884,7 @@ def run_task(
     pins: Sequence[str],
     log_dir: str,
     interval: float = 0.0,
-) -> List[Tuple[str, int, str]]:
+) -> List[Tuple[str, int]]:
     """一个任务按账号跑。每个账号一个子进程，日志仍带 [pin#序号]。
 
     JD_CONC_ALL 未开启时串行：等上一个账号子进程结束再启动下一个。
@@ -956,7 +911,7 @@ def run_task(
             fresh = _fresh_cookie_for(pin)
             if fresh == "":
                 print(f"{prefix}账号 {pin}：面板里没有启用的 CK，跳过 {filename}")
-                results.append((pin, 0, ""))
+                results.append((pin, 0))
                 continue
             if fresh:
                 env["JD_COOKIE"] = fresh
@@ -981,32 +936,31 @@ def run_task(
                 errors="replace",
                 bufsize=1,
             )
-            captured: List[str] = []
             reader = threading.Thread(
                 target=_pump_output,
-                args=(prefix, proc.stdout, handle, captured),
+                args=(prefix, proc.stdout, handle),
                 daemon=True,
             )
             reader.start()
-            started.append((pin, proc, handle, reader, captured))
+            started.append((pin, proc, handle, reader))
             if sequential:
                 code = proc.wait()
                 reader.join()
                 if handle is not None:
                     handle.close()
-                results.append((pin, code, "".join(captured)))
+                results.append((pin, code))
                 done.add(pin)
-        for pin, proc, handle, reader, captured in started:
+        for pin, proc, handle, reader in started:
             if pin in done:
                 continue
             code = proc.wait()
             reader.join()
             if handle is not None:
                 handle.close()
-            results.append((pin, code, "".join(captured)))
+            results.append((pin, code))
         return results
     finally:
-        for pin, proc, handle, reader, captured in started:
+        for pin, proc, handle, reader in started:
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
@@ -1041,7 +995,6 @@ def main() -> None:
     if not accounts:
         raise NoAccounts()
     pins = [unquote(item.pt_pin) for item in accounts]
-    by_pin = {unquote(item.pt_pin): item for item in accounts}
     _PIN_NUMBERS.clear()
     _PIN_NUMBERS.update({pin: index for index, pin in enumerate(pins, 1)})
     runnable = []
@@ -1063,7 +1016,6 @@ def main() -> None:
     interval = _stagger_seconds()
     click_logs = today_logs(task_log_dirs(SELF, "一键完成"))
     marks_by_pin = {pin: one_click_marks(click_logs, pin) for pin in pins}
-    expired_pins = set()
     for filename, name in runnable:
         folders = task_log_dirs(filename, name)
         logs = today_logs(folders)
@@ -1078,9 +1030,6 @@ def main() -> None:
             click_done = marks.get(name) == "done"
             if click_done and vote_task:
                 click_done = rank_vote_done(click_logs, pin)
-            if pin in expired_pins:
-                print(f"{prefix}{name}：账号 {pin} Cookie 已失效，跳过")
-                continue
             if pin in done_pins or click_done:
                 print(f"{prefix}{name}：账号 {pin} 今天已完成")
                 continue
@@ -1103,21 +1052,10 @@ def main() -> None:
                 detail += f"，间隔 {interval:g} 秒并发启动"
         print(f"{name}：开始执行，{detail}")
         results = run_task(filename, pending, ensure_log_dir(filename, folders), interval)
-        for pin, code, output in results:
-            prefix = _pin_prefix(pin, pins.index(pin) + 1)
+        for pin, code in results:
             if code != 0:
                 failed += 1
-                print(f"{prefix}{name}：账号 {pin} 退出码 {code}")
-            if not output or pin in expired_pins:
-                continue
-            expired = cookie_expired_in(output, pin)
-            if not expired and not pin_finished_in(output, pin):
-                profile = by_pin.get(pin)
-                if profile is not None and pin_logged_in(profile, prefix) is False:
-                    expired = True
-            if expired:
-                expired_pins.add(pin)
-                print(f"{prefix}账号 {pin} Cookie 已失效，后面的任务不再跑")
+                print(f"{_pin_prefix(pin, pins.index(pin) + 1)}{name}：账号 {pin} 退出码 {code}")
     print(f"\n全部任务处理完毕，执行 {started}，失败 {failed}")
     today_income(pins)
     if failed:

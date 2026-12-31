@@ -733,12 +733,17 @@ def main():
           "版本：20261230" in onekey
           and "减重抽豆" in order19
           and rank19["流感季守护"] < rank19["减重抽豆"] < rank19["刮京豆助力"])
-    check("19g 补齐上游失效跳过、排行榜投票完成、今日收入、子脚本提示过滤逻辑",
+    check("19g 补齐上游排行榜投票完成、今日收入、子脚本提示过滤逻辑",
           all(k in onekey for k in (
-              "def rank_vote_done(", "def pin_logged_in(", "def today_income(",
-              "def cookie_expired_in(", "def _show_child_line(",
-              "disable_expired_account", "RANK_VOTE_DONE", "EXPIRED_LINE", "CHILD_SETUP",
+              "def rank_vote_done(", "def today_income(",
+              "def _show_child_line(", "RANK_VOTE_DONE", "CHILD_SETUP",
               "today_income(pins)")))
+    check("19h 保留每个任务前重读 CK，不引入失效后不再执行的逻辑",
+          "_fresh_cookie_for(pin)" in onekey
+          and "每次给账号拉起子进程前" in onekey
+          and all(k not in onekey for k in (
+              "expired_pins", "pin_logged_in", "cookie_expired_in",
+              "disable_expired_account", "后面的任务不再跑")))
 
     print("=" * 60)
     print("结果: PASS=%d FAIL=%d" % (PASS, FAIL))
