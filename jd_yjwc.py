@@ -6,7 +6,7 @@ new Env('一键完成');
 '''
 """
 按任务一轮一轮跑。名单每次从目录里读，不写死。
-任务顺序按作者 TASK_ORDER（京豆多的在前，按最近三天合计）；没列进来的排在后面，再按文件名。
+任务顺序按本地 cache/earnings 里各账号最近三天的京豆总额从高到低排；京豆少或没有京豆的放后面，cache 里没出现过的任务排最后。每次启动先统计排序，再启动调度。
 同一个任务今天没跑完的账号一起跑。
 并发由 JD_CONC_ALL 控制，和普通脚本一致：JD_CONC_ALL=1（或 true/yes/on）时 fanout 并发，
 同一个任务有多个账号没跑时，每个账号一个子进程并发启动，账号之间按间隔错开：
@@ -26,7 +26,6 @@ JD_CONC_ALL 未开启（缺省或 0）时串行执行：每个账号等上一个
 青龙任务 isDisabled 为 1，或呆呆任务 status 为 0，这条脚本不再跑。同一个脚本还有一条开着就照跑。
 JD_RUN_DISABLED=1 时，面板禁用的脚本也会被执行；缺省不执行禁用脚本。
 面板里没有这条，或库读不到，仍按目录里的脚本跑。自己不再调用自己。
-任务顺序按作者 TASK_ORDER（京豆多的在前，按最近三天合计），没列进来的排在后面按文件名。
 放在同级目录（如 OkPatch）运行时，任务脚本从同级的 JDOOK 订阅目录读取和执行，也可用 JDOOK_DIR 指定。
 每次给账号拉起子进程前，都会重新从面板库读取这个账号当前启用的 CK，中途更新环境变量里的 CK 对后续任务立即生效；库里已没有该账号启用的 CK 时跳过该账号。
 某个任务里这个号的 CK 失效不会影响后面的任务：下一个任务前仍会重新读取面板库，CK 更新后继续执行。只有面板里这个号的 CK 仍处于启用状态才继续，禁用或删除后跳过。
@@ -83,6 +82,7 @@ from account_common import (  # noqa: E402
     _daidai_db_candidates,
     _ql_db_candidates,
     _sqlite_readonly,
+    earnings_dates,
     earnings_money,
     earnings_today,
     load_all_earnings,
@@ -94,63 +94,6 @@ from account_common import (  # noqa: E402
 
 ENV_NAME = re.compile(r"""new Env\(\s*['"](.+?)['"]\s*\)""")
 SKIP_NAMES = ("集电量", "捕鱼", "收益统计", "豆子7天统计", "小说赚钱", "刷视频", "网页签到中心", "自动评价", "wskey转换")
-# 一键完成按这个顺序跑。京豆多的在前，按最近三天合计；合计相同再看最近一天。
-# 没列进来的排在后面，再按脚本文件名。
-TASK_ORDER = (
-    "互动游戏",
-    "金融赚京豆",
-    "京东特价",
-    "排行榜做任务",
-    "看病买药",
-    "手机圈",
-    "砸金蛋",
-    "种豆得豆",
-    "手机馆",
-    "京东服务",
-    "国家补贴",
-    "京东惊喜",
-    "拍拍二手自营",
-    "零散小豆",
-    "京东校园",
-    "领券中心",
-    "金融领豆",
-    "交易指数",
-    "外卖抢金券",
-    "家居馆",
-    "权益中心领豆",
-    "能源工坊",
-    "圈子签到",
-    "JOY游记",
-    "京东秒杀",
-    "AI装备",
-    "服装美饰",
-    "快递小哥",
-    "月黑风高",
-    "天天挂京豆",
-    "京豆拍卖",
-    "天天领惊喜",
-    "守护豆田",
-    "全球购",
-    "天天试好运",
-    "新奇盲盒",
-    "超级明星",
-    "京东特价农场",
-    "东东农场",
-    "东东农场转盘",
-    "京东图书",
-    "好礼许愿机",
-    "家电赚金币",
-    "抽奖赢好礼",
-    "测评乐园",
-    "滑雪季",
-    "礼享派抽奖",
-    "直播抽奖",
-    "流感季守护",
-    "减重抽豆",
-    "刮京豆助力",
-    "试用免费申领",
-    "赚话费",
-)
 TASK_BANNER = re.compile(r"(?m)^(?:\[[^\[\]\s#]+#\d+\] )?任务：(.+?)\s*$")
 DONE_LINE = re.compile(r"账号\s+(\S+)\s+处理完毕")
 ACCOUNT_LINE = re.compile(r"账号\d+/\d+：(\S+)")
@@ -744,6 +687,39 @@ def _as_red(value) -> float:
         return 0.0
 
 
+def task_bean_totals() -> Dict[str, int]:
+    """按 cache/earnings 里各账号最近三天的每日明细，汇总每个任务的京豆总额。"""
+    dates = set(earnings_dates())
+    totals: Dict[str, int] = {}
+    for row in load_all_earnings():
+        days = row.get("days")
+        if not isinstance(days, dict):
+            continue
+        for day, scripts in days.items():
+            if str(day) not in dates or not isinstance(scripts, dict):
+                continue
+            for name, item in scripts.items():
+                task = str(name or "").strip()
+                if not task or not isinstance(item, dict):
+                    continue
+                totals[task] = totals.get(task, 0) + _as_int(item.get("beans"))
+    return totals
+
+
+def sort_runnable(
+    runnable: Sequence[Tuple[str, str]],
+    totals: Dict[str, int],
+) -> List[Tuple[str, str]]:
+    """京豆多的任务先跑；京豆少或 0 的排后面；cache 里没出现过的任务排最后。"""
+    def key(item: Tuple[str, str]):
+        filename, name = item
+        if name not in totals:
+            return (1, 0, filename)
+        return (0, -int(totals.get(name) or 0), filename)
+
+    return sorted(runnable, key=key)
+
+
 def _gain_text(beans: int, red: float, water: int, harvest: int) -> str:
     parts = [f"京豆🥔 x{beans}"]
     if red > 0:
@@ -1008,9 +984,12 @@ def main() -> None:
         if panel_disabled(filename) and run_disabled:
             print(f"面板已禁用，但按 JD_RUN_DISABLED=1 仍执行：{name}")
         runnable.append((filename, name))
-    rank = {name: index for index, name in enumerate(TASK_ORDER)}
-    runnable.sort(key=lambda item: (rank.get(item[1], len(TASK_ORDER)), item[0]))
-    print(f"找到 {len(runnable)} 个任务（按作者 TASK_ORDER 京豆收益从多到少），{len(pins)} 个账号")
+    totals = task_bean_totals()
+    runnable = sort_runnable(runnable, totals)
+    print(f"找到 {len(runnable)} 个任务（按 cache/earnings 最近三天京豆总额排序，已记录 {len(totals)} 个任务，没出现的排最后），{len(pins)} 个账号")
+    print("任务排序：" + "、".join(
+        f"{name}({totals[name]})" if name in totals else f"{name}(未记录)" for _, name in runnable
+    ))
     failed = 0
     started = 0
     interval = _stagger_seconds()

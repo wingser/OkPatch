@@ -31,7 +31,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-from typing import List
+from typing import Dict, List, Sequence, Tuple
 
 HERE = os.path.dirname(os.path.abspath(__file__))          # jd_patch 子目录
 PROJECT = os.path.dirname(HERE)                            # 仓库根，含 _payload / _aes / _key
@@ -707,38 +707,59 @@ def main():
     shutil.rmtree(tmp7, ignore_errors=True)
     tmp_root[0] = tmp
 
-    # --- 19. 一键脚本：作者 TASK_ORDER 排序、SKIP_NAMES、conc 参数保留 ---
+    # --- 19. 一键脚本：本地 cache 最近3天收益排序、SKIP_NAMES、conc 参数保留 ---
     onekey = open(os.path.join(HERE, "jd_yjwc.py"), encoding="utf-8").read()
     tree19 = ast.parse(onekey)
     literals19 = {}
+    funcs19 = {}
     for node in tree19.body:
-        if isinstance(node, ast.Assign) and any(getattr(t, "id", "") in ("TASK_ORDER", "SKIP_NAMES") for t in node.targets):
+        if isinstance(node, ast.Assign) and any(getattr(t, "id", "") == "SKIP_NAMES" for t in node.targets):
             literals19[node.targets[0].id] = ast.literal_eval(node.value)
-    order19 = literals19.get("TASK_ORDER", ())
+        elif isinstance(node, ast.FunctionDef) and node.name in ("sort_runnable", "task_bean_totals"):
+            funcs19[node.name] = node
     skip19 = literals19.get("SKIP_NAMES", ())
-    rank19 = {name: i for i, name in enumerate(order19)}
-    check("19a 一键脚本采用作者 TASK_ORDER", len(order19) == 53 and order19[0] == "互动游戏" and order19[-1] == "赚话费")
+    check("19a 一键脚本不再用作者固定任务表，改为本地 cache 近3天京豆统计排序",
+          "TASK_ORDER" not in onekey
+          and "def task_bean_totals(" in onekey and "def sort_runnable(" in onekey
+          and "earnings_dates()" in onekey and "load_all_earnings()" in onekey)
     check("19b 作者 SKIP_NAMES 已同步",
           len(skip19) == 9 and "小说赚钱" in skip19 and "刷视频" in skip19 and "wskey转换" in skip19)
-    check("19c 按 TASK_ORDER 排序（京豆多的在前，未知排最后）",
-          [n for _, n in sorted(
-              [("a.py", "滑雪季"), ("b.py", "互动游戏"), ("c.py", "未知任务"), ("d.py", "种豆得豆")],
-              key=lambda item: (rank19.get(item[1], len(order19)), item[0]))]
-          == ["互动游戏", "种豆得豆", "滑雪季", "未知任务"])
-    check("19d 已移除旧有豆标签排序", "panel_has_beans" not in onekey and "panel_order" not in onekey)
-    check("19e conc 参数全部保留",
+    ns19 = {
+        "Dict": Dict, "List": List, "Sequence": Sequence, "Tuple": Tuple,
+        "_as_int": lambda v: int(v or 0),
+        "earnings_dates": lambda: ["20261229", "20261230", "20261231"],
+        "load_all_earnings": lambda: [
+            {"pin": "a", "days": {
+                "20261228": {"旧任务": {"beans": 99}},
+                "20261229": {"高豆": {"beans": 10}, "零豆": {"beans": 0}},
+                "20261230": {"高豆": {"beans": 5}, "低豆": {"beans": 3}},
+            }},
+            {"pin": "b", "days": {
+                "20261231": {"高豆": {"beans": 2}, "低豆": {"beans": 4}},
+            }},
+        ],
+    }
+    exec(compile(ast.Module(body=[funcs19["task_bean_totals"], funcs19["sort_runnable"]], type_ignores=[]),
+                 "<jd_yjwc>", "exec"), ns19)
+    totals19 = ns19["task_bean_totals"]()
+    check("19c task_bean_totals 汇总全部账号最近三天京豆并忽略非最近日期",
+          totals19 == {"高豆": 17, "零豆": 0, "低豆": 7})
+    ordered19 = ns19["sort_runnable"]([
+        ("a.py", "未知任务"), ("b.py", "零豆"), ("c.py", "低豆"), ("d.py", "高豆"),
+    ], totals19)
+    check("19d 按最近三天京豆总额排序：多的在前，0/少的在后，cache 未出现的排最后",
+          [n for _, n in ordered19] == ["高豆", "低豆", "零豆", "未知任务"])
+    check("19e 已移除旧有豆标签排序", "panel_has_beans" not in onekey and "panel_order" not in onekey)
+    check("19f conc 参数全部保留",
           all(k in onekey for k in ("JD_CONC_STAGGER_SECONDS", "JD_CONC_EXCLUDE", "JD_CONC_ALL", "JD_RUN_DISABLED"))
           and "def _conc_enabled()" in onekey and "def _conc_excluded(" in onekey)
-    check("19f 同步 20261230 上游新任务减重抽豆与版本号",
-          "版本：20261230" in onekey
-          and "减重抽豆" in order19
-          and rank19["流感季守护"] < rank19["减重抽豆"] < rank19["刮京豆助力"])
-    check("19g 补齐上游排行榜投票完成、今日收入、子脚本提示过滤逻辑",
+    check("19g 版本号同步 20261230", "版本：20261230" in onekey)
+    check("19h 补齐上游排行榜投票完成、今日收入、子脚本提示过滤逻辑",
           all(k in onekey for k in (
               "def rank_vote_done(", "def today_income(",
               "def _show_child_line(", "RANK_VOTE_DONE", "CHILD_SETUP",
               "today_income(pins)")))
-    check("19h 保留每个任务前重读 CK，不引入失效后不再执行的逻辑",
+    check("19i 保留每个任务前重读 CK，不引入失效后不再执行的逻辑",
           "_fresh_cookie_for(pin)" in onekey
           and "每次给账号拉起子进程前" in onekey
           and all(k not in onekey for k in (
