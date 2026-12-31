@@ -2,7 +2,7 @@
 '''
 new Env('一键完成');
 1 1 1 1 1 1 jd_yjwc.py
-版本：20261224
+版本：20261230
 '''
 """
 按任务一轮一轮跑。名单每次从目录里读，不写死。
@@ -21,6 +21,8 @@ JD_CONC_ALL 未开启（缺省或 0）时串行执行：每个账号等上一个
 今天的每一份日志都看，不只看最新一份。早先跑完、后来又失败的，仍算完成。
 今天的日志里有这个号的「账号 处理完毕」才算顺利跑完。脚本日志和一键完成日志只要有一边写了，就不再跑。
 中途失效后重跑，已经顺利跑完的脚本仍会跳过。
+这个号的 Cookie 失效后，后面的任务不再跑。
+排行榜做任务的日志里要有「投票结束」或「没有剩余投票」才算完成，只有「处理完毕」下次还要跑。
 任务名称里带「集电量」「捕鱼」「收益统计」「豆子7天统计」「小说赚钱」「刷视频」「网页签到中心」「自动评价」或「wskey转换」的跳过。
 青龙任务 isDisabled 为 1，或呆呆任务 status 为 0，这条脚本不再跑。同一个脚本还有一条开着就照跑。
 JD_RUN_DISABLED=1 时，面板禁用的脚本也会被执行；缺省不执行禁用脚本。
@@ -31,6 +33,8 @@ JD_RUN_DISABLED=1 时，面板禁用的脚本也会被执行；缺省不执行�
 逐账号输出行（子进程输出和本脚本的逐账号提示）都以 [<pin>#序号] 开头，序号按本轮启动时的账号顺序 1..N，面板实时日志会据此按 #序号 过滤；各任务日志文件里仍写原始无前缀输出。
 
 这次跑出来的输出会再写一份到该任务的日志目录，下次才能看出今天跑过。
+子脚本读 Cookie 时的提示不打到一键完成的日志里，任务通知和脚本自己的运行日志照打。
+全部跑完后按 cache/earnings 汇总今天的收入。
 """
 
 import os
@@ -79,12 +83,18 @@ from account_common import (  # noqa: E402
     _daidai_db_candidates,
     _ql_db_candidates,
     _sqlite_readonly,
+    account_session,
+    disable_expired_account,
+    earnings_money,
     earnings_today,
+    load_all_earnings,
     note_run,
     notify,
+    query_nickname,
     ready_accounts,
     run_entry,
 )
+from proxy_pool import HotSkip, ProxyError, pool  # noqa: E402
 
 ENV_NAME = re.compile(r"""new Env\(\s*['"](.+?)['"]\s*\)""")
 SKIP_NAMES = ("集电量", "捕鱼", "收益统计", "豆子7天统计", "小说赚钱", "刷视频", "网页签到中心", "自动评价", "wskey转换")
@@ -140,6 +150,7 @@ TASK_ORDER = (
     "礼享派抽奖",
     "直播抽奖",
     "流感季守护",
+    "减重抽豆",
     "刮京豆助力",
     "试用免费申领",
     "赚话费",
@@ -147,6 +158,15 @@ TASK_ORDER = (
 TASK_BANNER = re.compile(r"(?m)^(?:\[[^\[\]\s#]+#\d+\] )?任务：(.+?)\s*$")
 DONE_LINE = re.compile(r"账号\s+(\S+)\s+处理完毕")
 ACCOUNT_LINE = re.compile(r"账号\d+/\d+：(\S+)")
+RANK_VOTE_DONE = re.compile(r"投票结束|没有剩余投票")
+CHILD_SETUP = (
+    re.compile(r"^从青龙读取了 \d+ 条启用的 JD_COOKIE$"),
+    re.compile(r"^账号 \S+ 使用 .+ 的 ClientHello$"),
+    re.compile(r"^账号 \S+ 的设备信息已写入 "),
+    re.compile(r"^JD_COOKIE 已只保留 pt_key 和 pt_pin$"),
+    re.compile(r"^JD_COOKIE 没有改成只保留 pt_key 和 pt_pin:"),
+)
+EXPIRED_LINE = re.compile(r"Cookie 已失效|Cookie已失效")
 _DIR_BANNER: Dict[str, str] = {}
 _BY_TASK: Dict[str, List[str]] = {}
 _TASK_IDS: Dict[str, List[Tuple[str, str]]] = {}
@@ -672,6 +692,155 @@ def ensure_log_dir(filename: str, folders: Sequence[str]) -> str:
     return ""
 
 
+def _show_child_line(line: str) -> bool:
+    """子脚本读 Cookie 的提示不打到一键完成日志。任务通知和运行日志照打。"""
+    text = line.strip()
+    if not text:
+        return True
+    return not any(pattern.search(text) for pattern in CHILD_SETUP)
+
+
+def cookie_expired_in(output: str, pin: str) -> bool:
+    if EXPIRED_LINE.search(output):
+        return True
+    texts = _pin_texts(pin)
+    return any(f"账号 {text} 已禁用" in output for text in texts)
+
+
+def pin_finished_in(output: str, pin: str) -> bool:
+    texts = _pin_texts(pin)
+    return any(re.search(rf"账号\s+{re.escape(text)}\s+处理完毕", output) for text in texts)
+
+
+def rank_vote_done(paths: Sequence[str], pin: str) -> bool:
+    """排行榜要投完票才算完成。只有「处理完毕」、没有投票结束或没有剩余投票的，下次还要跑。"""
+    texts = _pin_texts(pin)
+    for path in paths:
+        try:
+            handle = open(path, "r", encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        current = ""
+        in_account = False
+        vote_ok = False
+        with handle:
+            for raw in handle:
+                line = raw.strip()
+                banner = TASK_BANNER.search(line)
+                if banner:
+                    current = banner.group(1).strip()
+                    in_account = False
+                    vote_ok = False
+                    continue
+                if current != "排行榜做任务":
+                    continue
+                account = ACCOUNT_LINE.search(line)
+                if account:
+                    in_account = account.group(1) in texts
+                    vote_ok = False
+                    continue
+                if in_account and RANK_VOTE_DONE.search(line):
+                    vote_ok = True
+                done = DONE_LINE.search(line)
+                if done and done.group(1) in texts and vote_ok:
+                    return True
+    return False
+
+
+def pin_logged_in(profile, prefix: str = "") -> Optional[bool]:
+    """True 仍有效，False 已失效，None 这次没查清，不当失效。"""
+    pin = unquote(profile.pt_pin or "")
+    try:
+        pool.begin_account()
+    except ProxyError as exc:
+        print(f"{prefix}{exc}")
+        return None
+    with account_session(profile):
+        try:
+            nickname = query_nickname(profile.cookie)
+        except HotSkip as exc:
+            print(f"{prefix}{exc}")
+            return None
+        except ProxyError as exc:
+            print(f"{prefix}{exc}")
+            return None
+        except Exception as exc:
+            print(f"{prefix}账号 {pin} 登录校验异常: {exc}")
+            return None
+        if nickname is None:
+            print(f"{prefix}账号 {pin} Cookie 已失效！请重新获取")
+            disable_expired_account(pin)
+            return False
+        return True
+
+
+def _as_int(value) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _as_red(value) -> float:
+    try:
+        return float(value or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _gain_text(beans: int, red: float, water: int, harvest: int) -> str:
+    parts = [f"京豆🥔 x{beans}"]
+    if red > 0:
+        parts.append(f"红包🧧 x{earnings_money(red)}")
+    if water > 0:
+        parts.append(f"水滴💧 x{water}")
+    if harvest > 0:
+        parts.append(f"收获值🟢 x{harvest}")
+    return " ".join(parts)
+
+
+def today_income(pins: Sequence[str]) -> None:
+    """按收益缓存汇总这些账号今天的收入。"""
+    today = earnings_today()
+    wanted = {unquote(str(pin or "")).strip() for pin in pins if str(pin or "").strip()}
+    by_pin: Dict[str, Dict[str, float]] = {
+        pin: {"beans": 0, "red": 0.0, "water": 0, "harvest": 0} for pin in wanted
+    }
+    for row in load_all_earnings():
+        pin = unquote(str(row.get("pin") or "")).strip()
+        if pin not in by_pin:
+            continue
+        scripts = (row.get("days") or {}).get(today) or {}
+        if not isinstance(scripts, dict):
+            continue
+        total = by_pin[pin]
+        for name, item in scripts.items():
+            if name in ("一键完成", "收益统计") or not isinstance(item, dict):
+                continue
+            total["beans"] += _as_int(item.get("beans"))
+            total["red"] = round(float(total["red"]) + _as_red(item.get("red")), 2)
+            total["water"] += _as_int(item.get("water"))
+            total["harvest"] += _as_int(item.get("harvest"))
+    print("\n======== 今日收入 ========")
+    beans = 0
+    red = 0.0
+    water = 0
+    harvest = 0
+    for pin in pins:
+        item = by_pin.get(pin) or {"beans": 0, "red": 0.0, "water": 0, "harvest": 0}
+        pin_beans = int(item["beans"])
+        pin_red = float(item["red"])
+        pin_water = int(item["water"])
+        pin_harvest = int(item["harvest"])
+        print(f"{pin}：{_gain_text(pin_beans, pin_red, pin_water, pin_harvest)}")
+        beans += pin_beans
+        red = round(red + pin_red, 2)
+        water += pin_water
+        harvest += pin_harvest
+    if len(pins) > 1:
+        print(f"合计：{_gain_text(beans, red, water, harvest)}")
+
+
 def _env_flag(name: str) -> bool:
     """开关变量。1/true/yes/on 算开，其余和空都算关，和普通脚本的 fanout 口径一致。"""
     return (os.environ.get(name) or "").strip().lower() in {"1", "true", "yes", "on"}
@@ -737,11 +906,13 @@ def _fresh_cookie_for(pin: str) -> Optional[str]:
     return ""
 
 
-def _pump_output(prefix: str, stream, handle) -> None:
+def _pump_output(prefix: str, stream, handle, captured: List[str]) -> None:
     try:
         for line in iter(stream.readline, ""):
-            sys.stdout.write((prefix + line) if prefix else line)
-            sys.stdout.flush()
+            captured.append(line)
+            if _show_child_line(line):
+                sys.stdout.write((prefix + line) if prefix else line)
+                sys.stdout.flush()
             if handle is not None:
                 handle.write(line)
     except Exception:
@@ -758,7 +929,7 @@ def run_task(
     pins: Sequence[str],
     log_dir: str,
     interval: float = 0.0,
-) -> List[Tuple[str, int]]:
+) -> List[Tuple[str, int, str]]:
     """一个任务按账号跑。每个账号一个子进程，日志仍带 [pin#序号]。
 
     JD_CONC_ALL 未开启时串行：等上一个账号子进程结束再启动下一个。
@@ -785,7 +956,7 @@ def run_task(
             fresh = _fresh_cookie_for(pin)
             if fresh == "":
                 print(f"{prefix}账号 {pin}：面板里没有启用的 CK，跳过 {filename}")
-                results.append((pin, 0))
+                results.append((pin, 0, ""))
                 continue
             if fresh:
                 env["JD_COOKIE"] = fresh
@@ -810,31 +981,32 @@ def run_task(
                 errors="replace",
                 bufsize=1,
             )
+            captured: List[str] = []
             reader = threading.Thread(
                 target=_pump_output,
-                args=(prefix, proc.stdout, handle),
+                args=(prefix, proc.stdout, handle, captured),
                 daemon=True,
             )
             reader.start()
-            started.append((pin, proc, handle, reader))
+            started.append((pin, proc, handle, reader, captured))
             if sequential:
                 code = proc.wait()
                 reader.join()
                 if handle is not None:
                     handle.close()
-                results.append((pin, code))
+                results.append((pin, code, "".join(captured)))
                 done.add(pin)
-        for pin, proc, handle, reader in started:
+        for pin, proc, handle, reader, captured in started:
             if pin in done:
                 continue
             code = proc.wait()
             reader.join()
             if handle is not None:
                 handle.close()
-            results.append((pin, code))
+            results.append((pin, code, "".join(captured)))
         return results
     finally:
-        for pin, proc, handle, reader in started:
+        for pin, proc, handle, reader, captured in started:
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
@@ -869,6 +1041,7 @@ def main() -> None:
     if not accounts:
         raise NoAccounts()
     pins = [unquote(item.pt_pin) for item in accounts]
+    by_pin = {unquote(item.pt_pin): item for item in accounts}
     _PIN_NUMBERS.clear()
     _PIN_NUMBERS.update({pin: index for index, pin in enumerate(pins, 1)})
     runnable = []
@@ -890,18 +1063,28 @@ def main() -> None:
     interval = _stagger_seconds()
     click_logs = today_logs(task_log_dirs(SELF, "一键完成"))
     marks_by_pin = {pin: one_click_marks(click_logs, pin) for pin in pins}
+    expired_pins = set()
     for filename, name in runnable:
         folders = task_log_dirs(filename, name)
         logs = today_logs(folders)
         done_pins = finished_pins(logs, pins)
+        vote_task = filename == "jd_rankVote.py"
+        if vote_task:
+            done_pins = {pin for pin in done_pins if rank_vote_done(logs, pin)}
         pending = []
         for position, pin in enumerate(pins, 1):
             prefix = _pin_prefix(pin, position)
             marks = marks_by_pin.get(pin, {})
-            if pin in done_pins or marks.get(name) == "done":
+            click_done = marks.get(name) == "done"
+            if click_done and vote_task:
+                click_done = rank_vote_done(click_logs, pin)
+            if pin in expired_pins:
+                print(f"{prefix}{name}：账号 {pin} Cookie 已失效，跳过")
+                continue
+            if pin in done_pins or click_done:
                 print(f"{prefix}{name}：账号 {pin} 今天已完成")
                 continue
-            if logs or marks.get(name) == "ran":
+            if logs or marks.get(name) in ("ran", "done"):
                 print(f"{prefix}{name}：账号 {pin} 今天没有顺利跑完")
             elif newest_log(folders):
                 print(f"{prefix}{name}：账号 {pin} 最新日志不是今天")
@@ -920,11 +1103,23 @@ def main() -> None:
                 detail += f"，间隔 {interval:g} 秒并发启动"
         print(f"{name}：开始执行，{detail}")
         results = run_task(filename, pending, ensure_log_dir(filename, folders), interval)
-        for pin, code in results:
+        for pin, code, output in results:
+            prefix = _pin_prefix(pin, pins.index(pin) + 1)
             if code != 0:
                 failed += 1
-                print(f"{_pin_prefix(pin, pins.index(pin) + 1)}{name}：账号 {pin} 退出码 {code}")
+                print(f"{prefix}{name}：账号 {pin} 退出码 {code}")
+            if not output or pin in expired_pins:
+                continue
+            expired = cookie_expired_in(output, pin)
+            if not expired and not pin_finished_in(output, pin):
+                profile = by_pin.get(pin)
+                if profile is not None and pin_logged_in(profile, prefix) is False:
+                    expired = True
+            if expired:
+                expired_pins.add(pin)
+                print(f"{prefix}账号 {pin} Cookie 已失效，后面的任务不再跑")
     print(f"\n全部任务处理完毕，执行 {started}，失败 {failed}")
+    today_income(pins)
     if failed:
         note_run("fail", f"{failed}/{started} 个任务失败", failed, started or failed)
         sys.exit(1)

@@ -717,7 +717,7 @@ def main():
     order19 = literals19.get("TASK_ORDER", ())
     skip19 = literals19.get("SKIP_NAMES", ())
     rank19 = {name: i for i, name in enumerate(order19)}
-    check("19a 一键脚本采用作者 TASK_ORDER", len(order19) == 52 and order19[0] == "互动游戏" and order19[-1] == "赚话费")
+    check("19a 一键脚本采用作者 TASK_ORDER", len(order19) == 53 and order19[0] == "互动游戏" and order19[-1] == "赚话费")
     check("19b 作者 SKIP_NAMES 已同步",
           len(skip19) == 9 and "小说赚钱" in skip19 and "刷视频" in skip19 and "wskey转换" in skip19)
     check("19c 按 TASK_ORDER 排序（京豆多的在前，未知排最后）",
@@ -729,6 +729,16 @@ def main():
     check("19e conc 参数全部保留",
           all(k in onekey for k in ("JD_CONC_STAGGER_SECONDS", "JD_CONC_EXCLUDE", "JD_CONC_ALL", "JD_RUN_DISABLED"))
           and "def _conc_enabled()" in onekey and "def _conc_excluded(" in onekey)
+    check("19f 同步 20261230 上游新任务减重抽豆与版本号",
+          "版本：20261230" in onekey
+          and "减重抽豆" in order19
+          and rank19["流感季守护"] < rank19["减重抽豆"] < rank19["刮京豆助力"])
+    check("19g 补齐上游失效跳过、排行榜投票完成、今日收入、子脚本提示过滤逻辑",
+          all(k in onekey for k in (
+              "def rank_vote_done(", "def pin_logged_in(", "def today_income(",
+              "def cookie_expired_in(", "def _show_child_line(",
+              "disable_expired_account", "RANK_VOTE_DONE", "EXPIRED_LINE", "CHILD_SETUP",
+              "today_income(pins)")))
 
     print("=" * 60)
     print("结果: PASS=%d FAIL=%d" % (PASS, FAIL))
