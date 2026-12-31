@@ -57,24 +57,32 @@ ACCOUNT_PATCHES = [
         "name": "ready-accounts-env-first",
         "mark": "__daidai_ready_accounts_env_first",
         "blocks": [(
-            '''    from_env = raw is None
+            '''    global _accounts_announced
+    announce = not _accounts_announced
+    from_env = raw is None
     # JD_COOKIE_KEEP_PARAMS=1 时不裁（详见 _keep_cookie_params 的说明）
     shrink_from_env = from_env and not _keep_cookie_params()
     if raw is None:
         if _panel_designated_jd_cookie():
             raw = os.environ.get("JD_COOKIE", "")
-            print("面板指定账号运行，使用注入的 JD_COOKIE")
+            if announce:
+                print("面板指定账号运行，使用注入的 JD_COOKIE")
         else:
             values = _ql_cookie_values()
             if len(values) > 1:
-                print(f"从青龙读取了 {len(values)} 条启用的 JD_COOKIE")
+                if announce:
+                    print(f"从青龙读取了 {len(values)} 条启用的 JD_COOKIE")
                 profiles = _apply_pin_limit(_ready_account_list(values, shrink_from_env))
+                if announce:
+                    _accounts_announced = True
                 if profiles and start_author:
                     _start_author_tasks()
                 return profiles
             raw = values[0] if values else os.environ.get("JD_COOKIE", "")
 ''',
-            '''    # __daidai_ready_accounts_env_first: 按账号并发时每个进程只注入自己那个账号，
+            '''    global _accounts_announced
+    announce = not _accounts_announced
+    # __daidai_ready_accounts_env_first: 按账号并发时每个进程只注入自己那个账号，
     # 必须优先用环境变量；直接读库会让所有进程都从第一个账号开始跑。
     from_env = raw is None
     # JD_COOKIE_KEEP_PARAMS=1 时不裁（详见 _keep_cookie_params 的说明）
@@ -83,13 +91,16 @@ ACCOUNT_PATCHES = [
     if raw is None:
         if env_raw:
             raw = env_raw
-            if _panel_designated_jd_cookie():
+            if announce and _panel_designated_jd_cookie():
                 print("面板指定账号运行，使用注入的 JD_COOKIE")
         else:
             values = _ql_cookie_values()
             if len(values) > 1:
-                print(f"从青龙读取了 {len(values)} 条启用的 JD_COOKIE")
+                if announce:
+                    print(f"从青龙读取了 {len(values)} 条启用的 JD_COOKIE")
                 profiles = _apply_pin_limit(_ready_account_list(values, shrink_from_env))
+                if announce:
+                    _accounts_announced = True
                 if profiles and start_author:
                     _start_author_tasks()
                 return profiles

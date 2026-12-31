@@ -102,6 +102,8 @@ CONDITIONAL_FIELDS = (
 # build / clientVersion 在 UA 里都有，账号缓存缺这两项时就地解析，不让整条账号被判不完整。
 _BUILD_IN_UA = re.compile(r"appBuild/(\d{4,8})")
 _CLIENT_IN_UA = re.compile(r"jdapp;[^;]*;([^;]+);")
+# iPhone 是 CPU iPhone OS 18_5，iPad 是 CPU OS 15_8_8。
+_IOS_OS_IN_UA = re.compile(r"(?:iPhone OS|CPU OS) (\d+)[_.](\d+)")
 # 安卓 jdapp UA 里的系统版本和机型，例如 Android 15; V2231A Build/...
 _ANDROID_OS_IN_UA = re.compile(r"Android (\d+(?:\.\d+)?)")
 _ANDROID_MODEL_IN_UA = re.compile(r"Android [\d.]+; ([^;]+?)(?: Build/|; wv|\))")
@@ -160,6 +162,7 @@ def notify(*lines: str) -> None:
 
 _finish_ran = False
 _finish_armed = False
+_accounts_announced = False
 _author_started = False
 _author_thread = None
 _run_status = "ok"
@@ -893,10 +896,15 @@ class DeviceProfile:
             matched = _BUILD_IN_UA.search(self.user_agent or "")
             if matched:
                 self.build = matched.group(1)
-        if not self.client_version:
-            matched = _CLIENT_IN_UA.match(self.user_agent or "")
-            if matched:
-                self.client_version = matched.group(1)
+        matched = _CLIENT_IN_UA.match(self.user_agent or "")
+        ua_version = matched.group(1) if matched else ""
+        # 导入串末尾常带 clientVersion=1.0.0，App 版本以 jdapp UA 为准。
+        if ua_version and (not self.client_version or self.client_version == "1.0.0"):
+            self.client_version = ua_version
+        if not self.os_version:
+            ios_os = _IOS_OS_IN_UA.search(self.user_agent or "")
+            if ios_os:
+                self.os_version = f"{ios_os.group(1)}.{ios_os.group(2)}"
         self._fill_android_from_capture()
         # 只用于这次解析的提示，不写入账号缓存。
         self.raw_user_agent = ""
@@ -1958,7 +1966,7 @@ def _tls_ready(profile: DeviceProfile) -> bool:
         print(reason)
         return False
     spec = spec_for(profile.user_agent, profile.os_version)
-    if not in_author_task():
+    if not in_author_task() and not _accounts_announced:
         print(f"账号 {profile.pt_pin} 使用 {spec.label} 的 ClientHello")
     return True
 
@@ -2605,19 +2613,26 @@ def ready_accounts(raw: Optional[str] = None, *, start_author: bool = True) -> L
     拼在一起就只会留下 curl 里的号。呆呆面板把同名变量拼进进程时，某一条含 & 会用 && 分隔，
     先按 && 拆开，curl 里的 & 才不会被当成账号分隔符。没有 && 时仍按 & 拆。
     面板 desi、conc 指定账号时只用注入的 JD_COOKIE，不再从库里读全部启用账号。
+    作者任务隔一会儿会再读一遍账号，青龙条数和 ClientHello 只在第一次打印。
     """
+    global _accounts_announced
+    announce = not _accounts_announced
     from_env = raw is None
     # JD_COOKIE_KEEP_PARAMS=1 时不裁（详见 _keep_cookie_params 的说明）
     shrink_from_env = from_env and not _keep_cookie_params()
     if raw is None:
         if _panel_designated_jd_cookie():
             raw = os.environ.get("JD_COOKIE", "")
-            print("面板指定账号运行，使用注入的 JD_COOKIE")
+            if announce:
+                print("面板指定账号运行，使用注入的 JD_COOKIE")
         else:
             values = _ql_cookie_values()
             if len(values) > 1:
-                print(f"从青龙读取了 {len(values)} 条启用的 JD_COOKIE")
+                if announce:
+                    print(f"从青龙读取了 {len(values)} 条启用的 JD_COOKIE")
                 profiles = _apply_pin_limit(_ready_account_list(values, shrink_from_env))
+                if announce:
+                    _accounts_announced = True
                 if profiles and start_author:
                     _start_author_tasks()
                 return profiles
@@ -2631,6 +2646,8 @@ def ready_accounts(raw: Optional[str] = None, *, start_author: bool = True) -> L
     else:
         profiles = _ready_account_list(values, shrink_from_env)
     profiles = _apply_pin_limit(profiles)
+    if announce:
+        _accounts_announced = True
     if profiles and start_author:
         _start_author_tasks()
     return profiles
