@@ -765,6 +765,11 @@ def main():
           and all(k not in onekey for k in (
               "expired_pins", "pin_logged_in", "cookie_expired_in",
               "disable_expired_account", "后面的任务不再跑")))
+    check("19j 任务启动日志带第几个/共几个任务进度",
+          "total_tasks = len(runnable)" in onekey
+          and "enumerate(runnable, 1)" in onekey
+          and "第 {task_index}/{total_tasks} 个" in onekey
+          and "[{task_index}/{total_tasks}] {name}：开始执行" in onekey)
 
     print("=" * 60)
     print("结果: PASS=%d FAIL=%d" % (PASS, FAIL))

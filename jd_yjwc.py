@@ -995,7 +995,8 @@ def main() -> None:
     interval = _stagger_seconds()
     click_logs = today_logs(task_log_dirs(SELF, "一键完成"))
     marks_by_pin = {pin: one_click_marks(click_logs, pin) for pin in pins}
-    for filename, name in runnable:
+    total_tasks = len(runnable)
+    for task_index, (filename, name) in enumerate(runnable, 1):
         folders = task_log_dirs(filename, name)
         logs = today_logs(folders)
         done_pins = finished_pins(logs, pins)
@@ -1021,7 +1022,7 @@ def main() -> None:
             pending.append(pin)
         if not pending:
             continue
-        print(f"\n======== 任务：{name} ========")
+        print(f"\n======== 任务：{name}（第 {task_index}/{total_tasks} 个）========")
         started += len(pending)
         detail = f"{len(pending)} 个账号：{'、'.join(pending)}"
         if len(pending) > 1:
@@ -1029,7 +1030,7 @@ def main() -> None:
                 detail += "，不并发、按顺序执行"
             elif interval > 0:
                 detail += f"，间隔 {interval:g} 秒并发启动"
-        print(f"{name}：开始执行，{detail}")
+        print(f"[{task_index}/{total_tasks}] {name}：开始执行，{detail}")
         results = run_task(filename, pending, ensure_log_dir(filename, folders), interval)
         for pin, code in results:
             if code != 0:
